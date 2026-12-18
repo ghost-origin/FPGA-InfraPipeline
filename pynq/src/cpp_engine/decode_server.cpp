@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "fpga_gemv_driver.hpp"
 #include "llama_engine.hpp"
 #include "protocol.hpp"
 
@@ -79,6 +80,55 @@ static void handle_client(int cfd, LlamaDecodeEngine& engine) {
     uint32_t backend_used = BACKEND_ARM_FP32;
     int pos = 0;
     int cur_token = 1;
+
+    if (hdr.cmd == CMD_CO_DECODE_SESSION) {
+        const int prompt_len = static_cast<int>(hdr.prompt_len);
+        const size_t elem_bytes = kv_is_fp16 ? 2 : 4;
+        const size_t kv_bytes = static_cast<size_t>(engine.cfg.n_layers) * 2
+                                * prompt_len * engine.cfg.kv_dim() * elem_bytes;
+        std::vector<uint8_t> kv_buf(kv_bytes);
+
+        auto t_kv0 = Clock::now();
+        if (!recv_exact(cfd, kv_buf.data(), kv_bytes)) return;
+        engine.load_kv_from_buffer(kv_buf.data(), prompt_len, kv_is_fp16);
+        kv_recv_us = us_since(t_kv0);
+
+        pos = prompt_len;
+        cur_token = static_cast<int>(hdr.first_token);
+        int max_steps = static_cast<int>(hdr.max_new_tokens);
+        int limit = engine.cfg.seq_len - 1 - pos;
+        if (max_steps > limit) max_steps = limit;
+        if (max_steps < 0) max_steps = 0;
+
+        uint32_t n_generated = 0;
+        auto t_dec0 = Clock::now();
+        for (int s = 0; s < max_steps; ++s) {
+            auto ts0 = Clock::now();
+            const float* hidden = engine.forward_layers_only(cur_token, pos, use_int8, use_fpga, backend_used);
+            uint32_t step_us = us_since(ts0);
+
+            if (!send_exact(cfd, &step_us, sizeof(step_us))) return;
+            if (!send_exact(cfd, hidden, static_cast<size_t>(engine.cfg.dim) * sizeof(float))) return;
+
+            uint32_t next_tok = 2;
+            if (!recv_exact(cfd, &next_tok, sizeof(next_tok))) return;
+            ++n_generated;
+            ++pos;
+            cur_token = static_cast<int>(next_tok);
+            if (next_tok == 2 || next_tok == TOKEN_DONE_SENTINEL) break;
+        }
+        uint32_t decode_total_us = us_since(t_dec0);
+        DecodeSummary sum{n_generated, kv_recv_us, 0, decode_total_us, backend_used, 0};
+        send_exact(cfd, &sum, sizeof(sum));
+        std::printf(
+            "[CO-DEC] prompt=%u gen=%u kv_ms=%.2f total_ms=%.2f tps=%.2f backend=%u\n",
+            hdr.prompt_len, n_generated, kv_recv_us / 1000.0, decode_total_us / 1000.0,
+            (decode_total_us > 0) ? (n_generated * 1e6 / decode_total_us) : 0.0,
+            backend_used
+        );
+        std::fflush(stdout);
+        return;
+    }
 
     if (hdr.cmd == CMD_DECODE_WITH_KV) {
         const int prompt_len = static_cast<int>(hdr.prompt_len);
@@ -157,15 +207,17 @@ int main(int argc, char** argv) {
     std::string fp32_path;
     std::string q8_path;
     int port = 5000;
+    bool enable_fpga = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--fp32" && i + 1 < argc) fp32_path = argv[++i];
         else if (arg == "--q8" && i + 1 < argc) q8_path = argv[++i];
         else if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (arg == "--fpga") enable_fpga = true;
     }
     if (fp32_path.empty() && q8_path.empty()) {
-        std::fprintf(stderr, "Usage: %s [--fp32 stories15M.bin] [--q8 stories15M_q80.bin] [--port 5000]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--fp32 stories15M.bin] [--q8 stories15M_q80.bin] [--port 5000] [--fpga]\n", argv[0]);
         return 1;
     }
 
@@ -178,6 +230,46 @@ int main(int argc, char** argv) {
         std::printf("[INIT] Loading Q8_0 weights: %s\n", q8_path.c_str());
         engine.load_q8(q8_path);
     }
+
+#ifdef USE_PYNQ_FPGA_CMA
+    if (enable_fpga && engine.q8.loaded) {
+        const auto& c = engine.cfg;
+        const int kv_dim = c.kv_dim();
+        size_t total_b = 0;
+        total_b += static_cast<size_t>(c.n_layers) * (
+            FpgaGemvDriver::packed_matrix_bytes(c.dim, c.dim) * 2 +
+            FpgaGemvDriver::packed_matrix_bytes(c.dim, kv_dim) * 2 +
+            FpgaGemvDriver::packed_matrix_bytes(c.dim, c.hidden_dim) * 2 +
+            FpgaGemvDriver::packed_matrix_bytes(c.hidden_dim, c.dim) + 512
+        );
+        total_b += FpgaGemvDriver::packed_matrix_bytes(c.dim, c.vocab_size) + 512;
+
+        auto& drv = FpgaGemvDriver::instance();
+        if (drv.init(total_b, std::max(c.vocab_size, c.hidden_dim))) {
+            auto reg_sub = [&](const Q8Tensor& base, size_t elem_off, int n, int d) {
+                Q8Tensor sub{base.q + elem_off, base.s + elem_off / Q8_GS};
+                drv.register_matrix(sub, n, d);
+            };
+            for (int l = 0; l < c.n_layers; ++l) {
+                reg_sub(engine.q8.wq, static_cast<size_t>(l) * c.dim * c.dim, c.dim, c.dim);
+                reg_sub(engine.q8.wk, static_cast<size_t>(l) * kv_dim * c.dim, c.dim, kv_dim);
+                reg_sub(engine.q8.wv, static_cast<size_t>(l) * kv_dim * c.dim, c.dim, kv_dim);
+                reg_sub(engine.q8.wo, static_cast<size_t>(l) * c.dim * c.dim, c.dim, c.dim);
+                reg_sub(engine.q8.w1, static_cast<size_t>(l) * c.hidden_dim * c.dim, c.dim, c.hidden_dim);
+                reg_sub(engine.q8.w2, static_cast<size_t>(l) * c.dim * c.hidden_dim, c.hidden_dim, c.dim);
+                reg_sub(engine.q8.w3, static_cast<size_t>(l) * c.hidden_dim * c.dim, c.dim, c.hidden_dim);
+            }
+            drv.register_matrix(engine.q8.wcls, c.dim, c.vocab_size);
+            drv.flush_weight_pool();
+            fpga_gemv_hook() = &FpgaGemvDriver::static_hook;
+            std::printf("[FPGA] Hardware Q8_0 GEMV hook ARMED!\n");
+        } else {
+            std::fprintf(stderr, "[FPGA] Falling back to ARM NEON CPU backend.\n");
+        }
+    }
+#else
+    (void)enable_fpga;
+#endif
     std::printf(
         "[READY] dim=%d hidden=%d layers=%d heads=%d kv_heads=%d vocab=%d seq=%d (fp32=%d q8=%d)\n",
         engine.cfg.dim, engine.cfg.hidden_dim, engine.cfg.n_layers, engine.cfg.n_heads,

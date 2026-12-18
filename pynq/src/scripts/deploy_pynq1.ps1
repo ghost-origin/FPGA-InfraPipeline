@@ -13,6 +13,7 @@ Write-Host "[2/4] Uploading C++ decode server source..."
 scp (Join-Path $RepoRoot "pynq\src\cpp_engine\Makefile") `
     (Join-Path $RepoRoot "pynq\src\cpp_engine\protocol.hpp") `
     (Join-Path $RepoRoot "pynq\src\cpp_engine\gemv_backend.hpp") `
+    (Join-Path $RepoRoot "pynq\src\cpp_engine\fpga_gemv_driver.hpp") `
     (Join-Path $RepoRoot "pynq\src\cpp_engine\llama_engine.hpp") `
     (Join-Path $RepoRoot "pynq\src\cpp_engine\decode_server.cpp") `
     "${BoardHost}:~/llm_infra/src/"
@@ -25,5 +26,5 @@ if (-not $SkipModels) {
 }
 
 Write-Host "[4/4] Building decode_server natively with ARMv7 NEON + OpenMP..."
-ssh $BoardHost "cd ~/llm_infra/src && sed -i 's/\r$//' Makefile *.hpp *.cpp && make clean && make -j2 && cp decode_server ~/llm_infra/bin/decode_server && ls -lh ~/llm_infra/bin/decode_server"
+ssh $BoardHost "pkill -x decode_server 2>/dev/null || true; sleep 0.2; cd ~/llm_infra/src && sed -i 's/\r$//' Makefile *.hpp *.cpp && make clean && make -j2 && install -m 755 decode_server ~/llm_infra/bin/decode_server && ls -lh ~/llm_infra/bin/decode_server"
 Write-Host "[DONE] Deployed decode_server to $BoardHost."

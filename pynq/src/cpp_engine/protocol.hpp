@@ -10,6 +10,7 @@ constexpr uint32_t PROTO_MAGIC = 0x50594E51u; // "PYNQ"
 constexpr uint32_t CMD_DECODE_WITH_KV    = 1;
 constexpr uint32_t CMD_STANDALONE_PROMPT = 2;
 constexpr uint32_t CMD_PING_STATUS       = 3;
+constexpr uint32_t CMD_CO_DECODE_SESSION = 4;
 
 constexpr uint32_t FLAG_KV_FP16  = 1u << 0;
 constexpr uint32_t FLAG_USE_INT8 = 1u << 1;

@@ -188,7 +188,7 @@ public:
         }
     }
 
-    int forward_step(int token, int pos, bool use_int8, bool use_fpga, uint32_t& backend_used) {
+    const float* forward_layers_only(int token, int pos, bool use_int8, bool use_fpga, uint32_t& backend_used) {
         const bool run_q8 = use_int8 && q8.loaded;
         const bool run_fpga = run_q8 && use_fpga && (fpga_gemv_hook() != nullptr);
         backend_used = run_fpga ? BACKEND_FPGA_PL_GEMV
@@ -238,7 +238,6 @@ public:
             run_gemv(k_ptr,     xb_.data(), q8.wk, static_cast<size_t>(l) * kv_dim * dim, fp32.wk, dim, kv_dim);
             run_gemv(v_ptr,     xb_.data(), q8.wv, static_cast<size_t>(l) * kv_dim * dim, fp32.wv, dim, kv_dim);
 
-            // Paired-adjacent RoPE identical to llama2.c & gpu_engine.py
             for (int i = 0; i < dim; i += 2) {
                 int head_dim = i % head_size;
                 float freq = 1.0f / std::pow(10000.0f, head_dim / static_cast<float>(head_size));
@@ -255,7 +254,6 @@ public:
                 }
             }
 
-            // Multi-head attention
             const float inv_sqrt_hs = 1.0f / std::sqrt(static_cast<float>(head_size));
             #pragma omp parallel for schedule(static)
             for (int h = 0; h < cfg.n_heads; ++h) {
@@ -293,7 +291,21 @@ public:
         }
 
         rmsnorm(x_.data(), x_.data(), rms_fin_base, dim);
-        run_gemv(logits_.data(), x_.data(), q8.wcls, 0, fp32.wcls, dim, cfg.vocab_size);
+        return x_.data();
+    }
+
+    int forward_step(int token, int pos, bool use_int8, bool use_fpga, uint32_t& backend_used) {
+        const float* hidden = forward_layers_only(token, pos, use_int8, use_fpga, backend_used);
+        const bool run_q8 = use_int8 && q8.loaded;
+        const bool run_fpga = run_q8 && use_fpga && (fpga_gemv_hook() != nullptr);
+        if (run_q8) {
+            quantize_vec_q8(hidden, cfg.dim, xq_.data(), xs_.data());
+            if (!(run_fpga && fpga_gemv_hook()(logits_.data(), xq_.data(), xs_.data(), q8.wcls, cfg.dim, cfg.vocab_size))) {
+                matmul_q80_neon(logits_.data(), xq_.data(), xs_.data(), q8.wcls, cfg.dim, cfg.vocab_size);
+            }
+        } else {
+            matmul_fp32_cpu(logits_.data(), hidden, fp32.wcls, cfg.dim, cfg.vocab_size);
+        }
 
         int best = 0;
         float best_v = logits_[0];

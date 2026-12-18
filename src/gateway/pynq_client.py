@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .protocol import (
+    CMD_CO_DECODE_SESSION,
     CMD_DECODE_WITH_KV,
     CMD_PING_STATUS,
     CMD_STANDALONE_PROMPT,
@@ -212,3 +213,43 @@ class PynqDecodeClient:
                     yield ("done", 0.0, summary)
                     return
                 yield ("token", tok, step_us)
+
+    def stream_co_decode_with_kv(
+        self,
+        prompt_len: int,
+        first_token: int,
+        kv_cache: np.ndarray,
+        dim: int,
+        lm_head_fn,
+        max_new_tokens: int = 128,
+        use_int8: bool = True,
+        use_fpga: bool = False,
+    ):
+        """Split Co-Decode: PYNQ runs 6 Transformer layers + KV cache; RTX 4060 runs 32K lm_head."""
+        kv_is_fp16 = kv_cache.dtype == np.float16
+        flags = (
+            (FLAG_KV_FP16 if kv_is_fp16 else 0)
+            | (FLAG_USE_INT8 if use_int8 else 0)
+            | (FLAG_USE_FPGA if use_fpga else 0)
+        )
+        payload = np.ascontiguousarray(kv_cache).tobytes()
+        hdr = struct.pack(
+            REQ_HEADER_FMT, MAGIC, CMD_CO_DECODE_SESSION, prompt_len, first_token, max_new_tokens, flags
+        )
+        hidden_bytes = dim * 4
+        t0 = time.perf_counter()
+        with self._connect() as sock:
+            sock.sendall(hdr)
+            sock.sendall(payload)
+            kv_send_ms = (time.perf_counter() - t0) * 1000.0
+            for _ in range(max_new_tokens):
+                (step_us,) = struct.unpack("<I", recv_exact(sock, 4))
+                h_raw = recv_exact(sock, hidden_bytes)
+                h_np = np.frombuffer(h_raw, dtype=np.float32).copy()
+                next_tok = int(lm_head_fn(h_np))
+                sock.sendall(struct.pack("<I", next_tok))
+                yield ("token", next_tok, step_us)
+                if next_tok == 2:
+                    break
+            summary = DecodeSummary(*struct.unpack(SUMMARY_FMT, recv_exact(sock, SUMMARY_SIZE)))
+            yield ("done", kv_send_ms, summary)

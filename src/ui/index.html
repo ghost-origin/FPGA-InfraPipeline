@@ -44,7 +44,8 @@
     <div class="row">
       <label>模式:
         <select id="mode">
-          <option value="hetero_pd" selected>异构 PD 分离: RTX 4060 Prefill + PYNQ-Z2 Decode</option>
+          <option value="hetero_co_decode" selected>异构联合解码: 4060 Prefill+词表头 / PYNQ 6层Transformer</option>
+          <option value="hetero_pd">异构 PD 分离: RTX 4060 Prefill + PYNQ-Z2 全量 Decode</option>
           <option value="gpu_only">纯显卡对照: RTX 4060 Full</option>
           <option value="pynq_standalone">纯板卡对照: PYNQ-Z2 Standalone</option>
         </select>

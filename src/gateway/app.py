@@ -30,7 +30,7 @@ gpu_lock = threading.Lock()
 class GenerateReq(BaseModel):
     prompt: str = "Once upon a time, there was a little robot who lived on a green board."
     max_new_tokens: int = 80
-    mode: str = "hetero_pd"  # gpu_only | hetero_pd | pynq_standalone
+    mode: str = "hetero_co_decode"  # hetero_co_decode | hetero_pd | gpu_only | pynq_standalone
     use_int8: bool = True
     use_fpga: bool = False
     kv_fp16: bool = True
@@ -110,6 +110,49 @@ def generate(req: GenerateReq):
                         "mode": f"PYNQ-Z2 Standalone ({summary.backend_name})",
                         "ttft_ms": round(summary.prefill_us / 1000.0, 2),
                         "kv_ms": 0.0,
+                        "decode_tps": round(summary.decode_tps, 2),
+                        "tokens": n_toks,
+                    })
+            return
+
+        if req.mode == "hetero_co_decode":
+            with gpu_lock:
+                pf = gpu_engine.prefill(ids, kv_fp16=req.kv_fp16)
+
+            prev = ids[-1]
+            yield emit({"type": "token", "text": tokenizer.decode_token(prev, pf.first_token)})
+            prev = pf.first_token
+            n_toks = 1
+
+            def run_lm_head(h_np):
+                with gpu_lock:
+                    return gpu_engine.lm_head_argmax(h_np)
+
+            for ev in pynq_client.stream_co_decode_with_kv(
+                pf.prompt_len,
+                pf.first_token,
+                pf.kv_cache,
+                gpu_engine.cfg.dim,
+                run_lm_head,
+                max_new_tokens=max_new,
+                use_int8=req.use_int8,
+                use_fpga=req.use_fpga,
+            ):
+                if ev[0] == "token":
+                    tok = ev[1]
+                    if tok != 2:
+                        yield emit({"type": "token", "text": tokenizer.decode_token(prev, tok)})
+                        prev = tok
+                        n_toks += 1
+                else:
+                    kv_send_ms, summary = ev[1], ev[2]
+                    yield emit({
+                        "type": "done",
+                        "mode": f"Split Co-Decode: PYNQ 6 Layers ({summary.backend_name}) + RTX 4060 LM Head",
+                        "ttft_ms": round(pf.prefill_ms + pf.kv_pack_ms + kv_send_ms, 2),
+                        "gpu_prefill_ms": round(pf.prefill_ms, 2),
+                        "kv_ms": round(summary.kv_recv_us / 1000.0, 2),
+                        "kv_kb": round(pf.kv_cache.nbytes / 1024.0, 1),
                         "decode_tps": round(summary.decode_tps, 2),
                         "tokens": n_toks,
                     })

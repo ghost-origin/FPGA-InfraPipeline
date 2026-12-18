@@ -124,6 +124,13 @@ class GPULlama2Engine:
             torch.cuda.synchronize(self.device)
 
     @torch.inference_mode()
+    def lm_head_argmax(self, hidden_np: np.ndarray) -> int:
+        """Fast GPU LM head (32000 x dim) for Split Co-Decode with PYNQ-Z2."""
+        h = torch.from_numpy(hidden_np).to(self.device, non_blocking=False)
+        logits = F.linear(h, self.wcls)
+        return int(torch.argmax(logits).item())
+
+    @torch.inference_mode()
     def prefill(self, prompt_tokens: list[int], kv_fp16: bool = True) -> PrefillResult:
         """Parallel batched prefill on GPU; returns exact KV cache and first next token."""
         c = self.cfg
