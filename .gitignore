@@ -1,0 +1,39 @@
+# Vivado and Vitis build artifacts
+*.jou
+*.log
+*.str
+*.dmp
+.Xil/
+*.runs/
+*.cache/
+*.hw/
+*.ip_user_files/
+*.sim/
+*.gen/
+*.srcs/sources_1/bd/*/ip/
+hw/hls/proj_*/
+hw/vivado/build/
+
+# Model weights and large binary caches
+*.bin
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.onnx
+models/
+
+# Python and C++ build outputs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.o
+*.so
+*.exe
+board/cpp_engine/build/
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.vscode/
