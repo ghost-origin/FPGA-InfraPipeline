@@ -1,4 +1,4 @@
-# Vivado and Vitis build artifacts
+# Vivado / Vitis intermediate build artifacts (keep tcl, rtl, hls, xdc, and released bit/hwh)
 *.jou
 *.log
 *.str
@@ -11,17 +11,16 @@
 *.sim/
 *.gen/
 *.srcs/sources_1/bd/*/ip/
-hw/hls/proj_*/
-hw/vivado/build/
+pynq/fpga/hls/proj_*/
+pynq/fpga/vivado/build/
 
-# Model weights and large binary caches
-*.bin
-*.gguf
-*.safetensors
-*.pt
-*.pth
-*.onnx
-models/
+# Model weight binaries (download via models/download_models.py)
+models/**/*.bin
+models/**/*.gguf
+models/**/*.safetensors
+models/**/*.pt
+models/**/*.pth
+models/**/*.onnx
 
 # Python and C++ build outputs
 __pycache__/
@@ -31,7 +30,7 @@ venv/
 *.o
 *.so
 *.exe
-board/cpp_engine/build/
+pynq/src/cpp_engine/build/
 
 # OS and IDE files
 .DS_Store
