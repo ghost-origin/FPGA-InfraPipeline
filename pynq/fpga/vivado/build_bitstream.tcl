@@ -45,6 +45,7 @@ connect_bd_net [get_bd_pins ps7/FCLK_RESET0_N] [get_bd_pins rst_ps7_100M/ext_res
 
 # 3. HLS Q8_0 GEMV Accelerator IP (4x 64-bit m_axi + s_axi_control)
 set gemv_vlnv [lindex [get_ipdefs -filter {NAME == q8_gemv_accel}] 0]
+puts "Using HLS IP VLNV: $gemv_vlnv"
 create_bd_cell -type ip -vlnv $gemv_vlnv gemv0
 connect_bd_net [get_bd_pins ps7/FCLK_CLK0] [get_bd_pins gemv0/ap_clk]
 connect_bd_net [get_bd_pins rst_ps7_100M/peripheral_aresetn] [get_bd_pins gemv0/ap_rst_n]
@@ -72,23 +73,27 @@ create_bd_cell -type module -reference gemv_activity_led led_mon0
 create_bd_port -dir O -from 3 -to 0 led
 connect_bd_net [get_bd_pins ps7/FCLK_CLK0] [get_bd_pins led_mon0/aclk]
 connect_bd_net [get_bd_pins rst_ps7_100M/peripheral_aresetn] [get_bd_pins led_mon0/aresetn]
-connect_bd_net [get_bd_pins gemv0/m_axi_gmem0_RVALID] [get_bd_pins led_mon0/axi_rvalid]
-connect_bd_net [get_bd_pins gemv0/m_axi_gmem0_WVALID] [get_bd_pins led_mon0/axi_wvalid]
 connect_bd_net [get_bd_pins gemv0/interrupt] [get_bd_pins led_mon0/kernel_irq]
 connect_bd_net [get_bd_pins led_mon0/led] [get_bd_ports led]
 
 # 7. Assign deterministic address map (Control at 0x43C00000, DDR HP0..3 full 512MB)
 assign_bd_address
-set_property offset 0x43C00000 [get_bd_addr_segs {ps7/Data/SEG_gemv0_Reg}]
-set_property range  64K        [get_bd_addr_segs {ps7/Data/SEG_gemv0_Reg}]
+set ctrl_seg [get_bd_addr_segs -of_objects [get_bd_addr_spaces ps7/Data] -filter {NAME =~ *gemv0*}]
+puts "Control addr seg: $ctrl_seg"
+set_property offset 0x43C00000 $ctrl_seg
+set_property range  64K        $ctrl_seg
+
+foreach seg [get_bd_addr_segs] {
+    puts "ADDR_SEG: $seg offset=[get_property OFFSET $seg] range=[get_property RANGE $seg]"
+}
 
 validate_bd_design
 save_bd_design
 
 # 8. Generate HDL wrapper and run Synthesis + Implementation + Bitstream
 set bd_file [get_files design_1.bd]
-make_wrapper -files $bd_file -top
-add_files -norecurse [file join $work_dir vivado_proj pynq_q8_gemv.gen sources_1 bd design_1 hdl design_1_wrapper.v]
+set wrapper_file [make_wrapper -files $bd_file -top]
+add_files -norecurse $wrapper_file
 set_property top design_1_wrapper [current_fileset]
 update_compile_order -fileset sources_1
 

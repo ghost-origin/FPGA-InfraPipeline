@@ -1,0 +1,33 @@
+{
+  "board_backend": "FPGA_PL_GEMV",
+  "decode_tps": {
+    "arm_fp32": 10.88,
+    "arm_int8_neon": 23.25,
+    "fpga_pl_full": 43.75,
+    "split_co_decode_arm": 48.42,
+    "split_co_decode_fpga": 80.58,
+    "rtx4060_full": 106.23
+  },
+  "speedups": {
+    "fpga_vs_arm_neon": 1.88,
+    "fpga_vs_arm_fp32": 4.02,
+    "split_fpga_vs_fpga_full": 1.84,
+    "split_fpga_vs_arm_full": 3.47
+  },
+  "alignment": {
+    "fpga_vs_arm_q8": "65/65",
+    "fpga_vs_gpu": "64/65"
+  },
+  "pd_long_prompt": {
+    "standalone_fpga_ttft_ms": 1516.0,
+    "disagg_fpga_ttft_ms": 7.23,
+    "ttft_speedup": 209.56
+  },
+  "concurrent_tps": {
+    "gpu_only_tps": 118.17,
+    "hetero_gpu_lane_tps": 120.17,
+    "hetero_fpga_lane_tps": 39.33,
+    "hetero_total_tps": 159.5,
+    "net_tps_gain_pct": 34.98
+  }
+}

@@ -80,10 +80,10 @@ public:
         }
         mmio_ = reinterpret_cast<volatile uint32_t*>(mmio_v);
 
-        // Uncached small IO buffers for zero cache-flush latency per GEMV call
+        // Uncached tiny x_buf (~864B) for zero flush latency; cached y_buf for fast burst reads on 32K logits
         x_buf_ = static_cast<uint64_t*>(cma_alloc(8192, 0));
         y_buf_bytes_ = static_cast<size_t>(max_d) * sizeof(float);
-        y_buf_ = static_cast<float*>(cma_alloc(static_cast<uint32_t>(y_buf_bytes_), 0));
+        y_buf_ = static_cast<float*>(cma_alloc(static_cast<uint32_t>(y_buf_bytes_), 1));
         // Cacheable weight pool flushed ONCE after packing all model matrices
         w_pool_bytes_ = total_weight_bytes + 4096;
         w_pool_ = static_cast<uint8_t*>(cma_alloc(static_cast<uint32_t>(w_pool_bytes_), 1));
@@ -196,7 +196,9 @@ public:
             // Tight poll avoids OS sleep latency
         }
 
-        std::memcpy(xout, y_buf_, static_cast<size_t>(d) * sizeof(float));
+        const int out_bytes = static_cast<int>(static_cast<size_t>(d) * sizeof(float));
+        cma_invalidate_cache(y_buf_, y_phy_, out_bytes);
+        std::memcpy(xout, y_buf_, static_cast<size_t>(out_bytes));
         return true;
     }
 

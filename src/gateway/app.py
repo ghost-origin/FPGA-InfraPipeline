@@ -51,7 +51,9 @@ def status() -> dict:
         board_backend = s.backend_name
     except Exception:
         pass
-    bench_path = ROOT / "docs" / "bench_phase1_tinystories15m.json"
+    bench_p2 = ROOT / "docs" / "bench_phase2_fpga_accel.json"
+    bench_p1 = ROOT / "docs" / "bench_phase1_tinystories15m.json"
+    bench_path = bench_p2 if bench_p2.exists() else bench_p1
     bench = json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.exists() else None
     return {
         "gpu": str(gpu_engine.device),

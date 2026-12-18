@@ -4,7 +4,7 @@ add_files q8_gemv_accel.cpp
 add_files q8_gemv_accel.hpp
 add_files -tb tb_q8_gemv.cpp
 
-open_solution -reset sol1 -flow_target vivado
+open_solution -reset sol1
 set_part {xc7z020clg400-1}
 create_clock -period 10.0 -name default
 

@@ -22,3 +22,10 @@
 1. 主机有线网口 `以太网`：`192.168.2.1/24`，不设默认网关，保持 Wi-Fi 正常联网。
 2. 一号板卡 `pynq1`：`192.168.2.99/24`，SSH 免密登录，解码服务端口 `5000`。
 3. 二号板卡 `pynq2`：`192.168.2.100/24`，二阶段接入交换机后启用。
+
+## 3. 一键启动与基准复现
+
+1. 一键烧录比特流、拉起板端 FPGA 解码服务并启动本机监控网页：`powershell -ExecutionPolicy Bypass -File src/start_demo.ps1`，随后访问 `http://127.0.0.1:8000`。
+2. 完整硬件加速与并发聚合吞吐压测：`E:/anaconda/envs/mineru/python.exe src/bench/bench_fpga_accel.py`。
+3. 重建 FPGA 硬件镜像：先运行 `pynq/fpga/hls/build_hls.ps1`，再运行 `pynq/fpga/vivado/build_vivado.ps1`。
+

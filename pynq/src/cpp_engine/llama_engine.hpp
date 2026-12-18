@@ -212,12 +212,16 @@ public:
             std::memcpy(x_.data(), fp32.token_emb + static_cast<size_t>(token) * dim, dim * sizeof(float));
         }
 
+        auto run_gemv_preq = [&](float* out, const Q8Tensor& wq_t, size_t elem_off, int n, int d) {
+            Q8Tensor sub{wq_t.q + elem_off, wq_t.s + elem_off / Q8_GS};
+            if (run_fpga && fpga_gemv_hook()(out, xq_.data(), xs_.data(), sub, n, d)) return;
+            matmul_q80_neon(out, xq_.data(), xs_.data(), sub, n, d);
+        };
+
         auto run_gemv = [&](float* out, const float* in, const Q8Tensor& wq_t, size_t elem_off, const float* wf_p, int n, int d) {
             if (run_q8) {
                 quantize_vec_q8(in, n, xq_.data(), xs_.data());
-                Q8Tensor sub{wq_t.q + elem_off, wq_t.s + elem_off / Q8_GS};
-                if (run_fpga && fpga_gemv_hook()(out, xq_.data(), xs_.data(), sub, n, d)) return;
-                matmul_q80_neon(out, xq_.data(), xs_.data(), sub, n, d);
+                run_gemv_preq(out, wq_t, elem_off, n, d);
             } else {
                 matmul_fp32_cpu(out, in, wf_p + elem_off, n, d);
             }
@@ -234,9 +238,16 @@ public:
             float* k_ptr = key_cache_.data() + loff + static_cast<size_t>(pos) * kv_dim;
             float* v_ptr = val_cache_.data() + loff + static_cast<size_t>(pos) * kv_dim;
 
-            run_gemv(q_.data(), xb_.data(), q8.wq, static_cast<size_t>(l) * dim * dim, fp32.wq, dim, dim);
-            run_gemv(k_ptr,     xb_.data(), q8.wk, static_cast<size_t>(l) * kv_dim * dim, fp32.wk, dim, kv_dim);
-            run_gemv(v_ptr,     xb_.data(), q8.wv, static_cast<size_t>(l) * kv_dim * dim, fp32.wv, dim, kv_dim);
+            if (run_q8) {
+                quantize_vec_q8(xb_.data(), dim, xq_.data(), xs_.data());
+                run_gemv_preq(q_.data(), q8.wq, static_cast<size_t>(l) * dim * dim, dim, dim);
+                run_gemv_preq(k_ptr,     q8.wk, static_cast<size_t>(l) * kv_dim * dim, dim, kv_dim);
+                run_gemv_preq(v_ptr,     q8.wv, static_cast<size_t>(l) * kv_dim * dim, dim, kv_dim);
+            } else {
+                matmul_fp32_cpu(q_.data(), xb_.data(), fp32.wq + static_cast<size_t>(l) * dim * dim, dim, dim);
+                matmul_fp32_cpu(k_ptr,     xb_.data(), fp32.wk + static_cast<size_t>(l) * kv_dim * dim, dim, kv_dim);
+                matmul_fp32_cpu(v_ptr,     xb_.data(), fp32.wv + static_cast<size_t>(l) * kv_dim * dim, dim, kv_dim);
+            }
 
             for (int i = 0; i < dim; i += 2) {
                 int head_dim = i % head_size;
@@ -280,8 +291,14 @@ public:
             for (int i = 0; i < dim; ++i) x_[i] += xb2_[i];
 
             rmsnorm(xb_.data(), x_.data(), rms_ffn_base + static_cast<size_t>(l) * dim, dim);
-            run_gemv(hb_.data(),  xb_.data(), q8.w1, static_cast<size_t>(l) * hd * dim, fp32.w1, dim, hd);
-            run_gemv(hb2_.data(), xb_.data(), q8.w3, static_cast<size_t>(l) * hd * dim, fp32.w3, dim, hd);
+            if (run_q8) {
+                quantize_vec_q8(xb_.data(), dim, xq_.data(), xs_.data());
+                run_gemv_preq(hb_.data(),  q8.w1, static_cast<size_t>(l) * hd * dim, dim, hd);
+                run_gemv_preq(hb2_.data(), q8.w3, static_cast<size_t>(l) * hd * dim, dim, hd);
+            } else {
+                matmul_fp32_cpu(hb_.data(),  xb_.data(), fp32.w1 + static_cast<size_t>(l) * hd * dim, dim, hd);
+                matmul_fp32_cpu(hb2_.data(), xb_.data(), fp32.w3 + static_cast<size_t>(l) * hd * dim, dim, hd);
+            }
             for (int i = 0; i < hd; ++i) {
                 float v = hb_[i];
                 hb_[i] = (v / (1.0f + std::exp(-v))) * hb2_[i];

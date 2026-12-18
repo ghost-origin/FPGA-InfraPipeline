@@ -50,10 +50,11 @@
           <option value="pynq_standalone">纯板卡对照: PYNQ-Z2 Standalone</option>
         </select>
       </label>
-      <label>量化:
+      <label>量化与硬件:
         <select id="quant">
-          <option value="q8" selected>INT8 Q8_0 (NEON/FPGA 格式)</option>
-          <option value="fp32">FP32 精确对齐</option>
+          <option value="fpga" selected>FPGA PL 4通道硬件加速 (INT8 Q8_0)</option>
+          <option value="q8">板端 ARM NEON 软件对照 (INT8 Q8_0)</option>
+          <option value="fp32">板端 ARM FP32 精确对齐</option>
         </select>
       </label>
       <label>最大生成长度: <input id="maxTok" type="number" value="80" min="8" max="200" style="width:78px;" /></label>
@@ -96,8 +97,9 @@ document.getElementById('runBtn').addEventListener('click', async () => {
         prompt: document.getElementById('prompt').value,
         max_new_tokens: parseInt(document.getElementById('maxTok').value, 10) || 80,
         mode: document.getElementById('mode').value,
-        use_int8: document.getElementById('quant').value === 'q8',
-        kv_fp16: document.getElementById('quant').value === 'q8',
+        use_int8: document.getElementById('quant').value !== 'fp32',
+        use_fpga: document.getElementById('quant').value === 'fpga',
+        kv_fp16: document.getElementById('quant').value !== 'fp32',
       }),
     });
     const reader = resp.body.getReader();
