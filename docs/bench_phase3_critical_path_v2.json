@@ -1,0 +1,29 @@
+{
+  "host_device": "cpu",
+  "board_backend": "FPGA_PL_GEMV",
+  "decode_tps": {
+    "arm_fp32": 10.82,
+    "arm_int8_neon": 23.64,
+    "fpga_v2_full_hw_argmax": 89.36,
+    "split_co_decode_fpga_v2_cpu_head": 126.44
+  },
+  "speedups": {
+    "fpga_v2_vs_arm_neon": 3.78,
+    "fpga_v2_vs_arm_fp32": 8.26,
+    "split_v2_vs_fpga_v2_full": 1.41
+  },
+  "alignment": {
+    "fpga_v2_vs_arm_q8": "64/65",
+    "co_decode_vs_arm_q8": "65/65"
+  },
+  "prefill_pipeline_long_prompt": {
+    "standalone_fpga_v2_ttft_ms": 358.11,
+    "standalone_fpga_v2_decode_tps": 78.21,
+    "serial_pd_ready_ms": 76.26,
+    "serial_pd_exposed_kv_bubble_ms": 63.29,
+    "streaming_pd_ready_ms": 45.28,
+    "streaming_pd_exposed_kv_bubble_ms": 13.09,
+    "kv_bubble_reduction_pct": 79.32,
+    "ready_ttft_reduction_pct": 40.62
+  }
+}

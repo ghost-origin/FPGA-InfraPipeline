@@ -43,8 +43,11 @@ constexpr uint32_t REG_Y2_LO   = 0x64;
 constexpr uint32_t REG_Y2_HI   = 0x68;
 constexpr uint32_t REG_Y3_LO   = 0x70;
 constexpr uint32_t REG_Y3_HI   = 0x74;
-constexpr uint32_t REG_N       = 0x7C;
-constexpr uint32_t REG_ROWS_CH = 0x84;
+constexpr uint32_t REG_N           = 0x7C;
+constexpr uint32_t REG_ROWS_CH     = 0x84;
+constexpr uint32_t REG_ARGMAX_ONLY = 0x8C;
+constexpr uint32_t REG_BEST_IDX    = 0x94;
+constexpr uint32_t REG_BEST_VAL    = 0xA4;
 
 struct PackedMatrixPhy {
     uint32_t phy_w[4];
@@ -106,6 +109,21 @@ public:
         write_reg(REG_GIE, 1u);
         write_reg(REG_IER, 1u);
 
+        // Pre-write invariant 64-bit upper words & fixed x/y0 base addresses once
+        write_addr64(REG_X_IN_LO, x_phy_);
+        write_reg(REG_W0_HI, 0u);
+        write_reg(REG_W1_HI, 0u);
+        write_reg(REG_W2_HI, 0u);
+        write_reg(REG_W3_HI, 0u);
+        write_reg(REG_Y0_LO, y_phy_);
+        write_reg(REG_Y0_HI, 0u);
+        write_reg(REG_Y1_HI, 0u);
+        write_reg(REG_Y2_HI, 0u);
+        write_reg(REG_Y3_HI, 0u);
+        last_n_ = -1;
+        last_d_ = -1;
+        last_argmax_ = -1;
+
         ready_ = true;
         std::printf("[FPGA] Initialized q8_gemv_accel MMIO=0x%08x, CMA weight pool=%.2f MB (phy=0x%08x)\n",
                     FPGA_GEMV_BASE_ADDR, w_pool_bytes_ / (1024.0 * 1024.0), w_pool_phy_);
@@ -155,19 +173,11 @@ public:
                     registry_.size(), w_pool_used_ / (1024.0 * 1024.0));
     }
 
-    bool gemv(float* xout, const int8_t* xq, const float* xs, const Q8Tensor& w, int n, int d) {
-        if (!ready_) return false;
-        auto it = registry_.find(w.q);
-        if (it == registry_.end()) return false;
-        const PackedMatrixPhy& meta = it->second;
-        if (meta.n != n || meta.d != d) return false;
-
+    // Pack input vector x into uncached CMA buffer once (reused across shared Q/K/V or W1/W3!)
+    void stage_input_x(const int8_t* xq, const float* xs, int n) {
+        if (!ready_) return;
         const int n_groups = n >> 5;
         const int s_words  = (n_groups + 1) >> 1;
-        const int rows_per_ch = d >> 2;
-        const uint32_t y_stride_bytes = static_cast<uint32_t>(rows_per_ch) * sizeof(float);
-
-        // Pack input x into uncached CMA buffer (~1 us)
         for (int sw = 0; sw < s_words; ++sw) {
             uint32_t u0 = 0, u1 = 0;
             std::memcpy(&u0, &xs[sw * 2], 4);
@@ -175,30 +185,73 @@ public:
             x_buf_[sw] = static_cast<uint64_t>(u0) | (static_cast<uint64_t>(u1) << 32);
         }
         std::memcpy(x_buf_ + s_words, xq, static_cast<size_t>(n));
+    }
 
-        // Clear any pending ISR and program 4-channel AXI pointers
+    // Non-blocking launch: returns immediately so ARM CPU can overlap RoPE / MHA / SiLU!
+    // Set argmax_only=true for lm_head (wcls): skips 128 KB DDR3 writeback & computes argmax on-chip!
+    bool launch_async(const Q8Tensor& w, int n, int d, bool argmax_only = false) {
+        if (!ready_) return false;
+        auto it = registry_.find(w.q);
+        if (it == registry_.end()) return false;
+        const PackedMatrixPhy& meta = it->second;
+        if (meta.n != n || meta.d != d) return false;
+
+        const int rows_per_ch = d >> 2;
+        const int am_int = argmax_only ? 1 : 0;
+
         write_reg(REG_ISR, 1u);
-        write_addr64(REG_X_IN_LO, x_phy_);
-        write_addr64(REG_W0_LO, meta.phy_w[0]);
-        write_addr64(REG_W1_LO, meta.phy_w[1]);
-        write_addr64(REG_W2_LO, meta.phy_w[2]);
-        write_addr64(REG_W3_LO, meta.phy_w[3]);
-        write_addr64(REG_Y0_LO, y_phy_ + 0u * y_stride_bytes);
-        write_addr64(REG_Y1_LO, y_phy_ + 1u * y_stride_bytes);
-        write_addr64(REG_Y2_LO, y_phy_ + 2u * y_stride_bytes);
-        write_addr64(REG_Y3_LO, y_phy_ + 3u * y_stride_bytes);
-        write_reg(REG_N, static_cast<uint32_t>(n));
-        write_reg(REG_ROWS_CH, static_cast<uint32_t>(rows_per_ch));
+        write_reg(REG_W0_LO, meta.phy_w[0]);
+        write_reg(REG_W1_LO, meta.phy_w[1]);
+        write_reg(REG_W2_LO, meta.phy_w[2]);
+        write_reg(REG_W3_LO, meta.phy_w[3]);
+        if (d != last_d_) {
+            const uint32_t y_stride_bytes = static_cast<uint32_t>(rows_per_ch) * sizeof(float);
+            write_reg(REG_Y1_LO, y_phy_ + 1u * y_stride_bytes);
+            write_reg(REG_Y2_LO, y_phy_ + 2u * y_stride_bytes);
+            write_reg(REG_Y3_LO, y_phy_ + 3u * y_stride_bytes);
+            write_reg(REG_ROWS_CH, static_cast<uint32_t>(rows_per_ch));
+            last_d_ = d;
+        }
+        if (n != last_n_) {
+            write_reg(REG_N, static_cast<uint32_t>(n));
+            last_n_ = n;
+        }
+        if (am_int != last_argmax_) {
+            write_reg(REG_ARGMAX_ONLY, static_cast<uint32_t>(am_int));
+            last_argmax_ = am_int;
+        }
 
-        // Launch hardware kernel and busy-wait for ap_done (bit 1)
+        pending_d_ = d;
         write_reg(REG_AP_CTRL, 1u);
+        return true;
+    }
+
+    // Wait for hardware completion in argmax_only mode and read winning token directly from AXI-Lite!
+    int wait_argmax() {
         while ((read_reg(REG_AP_CTRL) & 0x2u) == 0u) {
             // Tight poll avoids OS sleep latency
         }
+        return static_cast<int>(read_reg(REG_BEST_IDX));
+    }
 
-        const int out_bytes = static_cast<int>(static_cast<size_t>(d) * sizeof(float));
+    // Wait for async hardware completion and return zero-copy pointer (or copy into xout if non-null)
+    const float* wait_done(float* xout = nullptr) {
+        while ((read_reg(REG_AP_CTRL) & 0x2u) == 0u) {
+            // Tight poll avoids OS sleep latency
+        }
+        const int out_bytes = static_cast<int>(static_cast<size_t>(pending_d_) * sizeof(float));
         cma_invalidate_cache(y_buf_, y_phy_, out_bytes);
-        std::memcpy(xout, y_buf_, static_cast<size_t>(out_bytes));
+        if (xout != nullptr) {
+            std::memcpy(xout, y_buf_, static_cast<size_t>(out_bytes));
+        }
+        return y_buf_;
+    }
+
+    bool gemv(float* xout, const int8_t* xq, const float* xs, const Q8Tensor& w, int n, int d) {
+        if (!ready_) return false;
+        stage_input_x(xq, xs, n);
+        if (!launch_async(w, n, d)) return false;
+        wait_done(xout);
         return true;
     }
 
@@ -224,6 +277,10 @@ private:
     size_t    y_buf_bytes_ = 0;
     size_t    w_pool_bytes_ = 0;
     size_t    w_pool_used_ = 0;
+    int       pending_d_ = 0;
+    int       last_n_ = -1;
+    int       last_d_ = -1;
+    int       last_argmax_ = -1;
     std::unordered_map<const int8_t*, PackedMatrixPhy> registry_;
 #endif
     bool ready_ = false;

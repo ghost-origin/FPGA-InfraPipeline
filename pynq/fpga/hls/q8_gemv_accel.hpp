@@ -3,7 +3,7 @@
 #include <ap_int.h>
 #include <cstdint>
 
-// Supports up to n = 5120 (covers TinyStories-15M 288/768, SmolLM2 576/1536, Qwen2.5-0.5B 896/4864)
+// Supports up to n = 5120 (TinyStories-15M 288/768, SmolLM2 576/1536, Qwen2.5-0.5B 896/4864)
 static constexpr int MAX_N = 5120;
 static constexpr int Q8_GROUP_SIZE = 32;
 static constexpr int MAX_GROUPS = MAX_N / Q8_GROUP_SIZE; // 160
@@ -22,6 +22,9 @@ void q8_gemv_accel(
     ap_uint<64>* y2,
     ap_uint<64>* y3,
     int n,
-    int rows_per_ch
+    int rows_per_ch,
+    int argmax_only,
+    int* best_idx,
+    float* best_val
 );
 }

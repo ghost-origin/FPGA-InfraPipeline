@@ -10,7 +10,9 @@ from .protocol import (
     CMD_DECODE_WITH_KV,
     CMD_PING_STATUS,
     CMD_STANDALONE_PROMPT,
+    CMD_STREAM_PREFILL_KV,
     DecodeSummary,
+    FLAG_CO_DECODE,
     FLAG_KV_FP16,
     FLAG_USE_FPGA,
     FLAG_USE_INT8,
@@ -253,3 +255,62 @@ class PynqDecodeClient:
                     break
             summary = DecodeSummary(*struct.unpack(SUMMARY_FMT, recv_exact(sock, SUMMARY_SIZE)))
             yield ("done", kv_send_ms, summary)
+
+    def stream_pipelined_pd(
+        self,
+        prompt_tokens: list[int],
+        prefill_stream_gen,
+        dim: int,
+        max_new_tokens: int = 128,
+        kv_fp16: bool = True,
+        use_int8: bool = True,
+        use_fpga: bool = True,
+        co_decode: bool = False,
+        lm_head_fn=None,
+    ):
+        """Layer-by-layer streaming Prefill -> Ethernet KV -> FPGA Decode (zero serial bubble!)."""
+        flags = (
+            (FLAG_KV_FP16 if kv_fp16 else 0)
+            | (FLAG_USE_INT8 if use_int8 else 0)
+            | (FLAG_USE_FPGA if use_fpga else 0)
+            | (FLAG_CO_DECODE if co_decode else 0)
+        )
+        hdr = struct.pack(
+            REQ_HEADER_FMT, MAGIC, CMD_STREAM_PREFILL_KV, len(prompt_tokens), 0, max_new_tokens, flags
+        )
+        t0 = time.perf_counter()
+        first_token = 1
+        prefill_ms = 0.0
+        with self._connect() as sock:
+            sock.sendall(hdr)
+            for item in prefill_stream_gen:
+                if item[0] == "kv_layer":
+                    sock.sendall(item[2])
+                elif item[0] == "done":
+                    first_token = int(item[1])
+                    prefill_ms = float(item[2])
+            sock.sendall(struct.pack("<I", first_token))
+            ttft_ms = (time.perf_counter() - t0) * 1000.0
+            yield ("first", first_token, ttft_ms, prefill_ms)
+
+            if co_decode:
+                hidden_bytes = dim * 4
+                for _ in range(max_new_tokens):
+                    (step_us,) = struct.unpack("<I", recv_exact(sock, 4))
+                    h_raw = recv_exact(sock, hidden_bytes)
+                    h_np = np.frombuffer(h_raw, dtype=np.float32).copy()
+                    next_tok = int(lm_head_fn(h_np))
+                    sock.sendall(struct.pack("<I", next_tok))
+                    yield ("token", next_tok, step_us)
+                    if next_tok == 2:
+                        break
+                summary = DecodeSummary(*struct.unpack(SUMMARY_FMT, recv_exact(sock, SUMMARY_SIZE)))
+                yield ("done", ttft_ms, summary)
+            else:
+                while True:
+                    tok, step_us = struct.unpack(TOKEN_FRAME_FMT, recv_exact(sock, TOKEN_FRAME_SIZE))
+                    if tok == TOKEN_DONE_SENTINEL:
+                        summary = DecodeSummary(*struct.unpack(SUMMARY_FMT, recv_exact(sock, SUMMARY_SIZE)))
+                        yield ("done", ttft_ms, summary)
+                        return
+                    yield ("token", tok, step_us)

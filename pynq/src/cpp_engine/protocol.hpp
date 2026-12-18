@@ -11,10 +11,12 @@ constexpr uint32_t CMD_DECODE_WITH_KV    = 1;
 constexpr uint32_t CMD_STANDALONE_PROMPT = 2;
 constexpr uint32_t CMD_PING_STATUS       = 3;
 constexpr uint32_t CMD_CO_DECODE_SESSION = 4;
+constexpr uint32_t CMD_STREAM_PREFILL_KV = 5;
 
-constexpr uint32_t FLAG_KV_FP16  = 1u << 0;
-constexpr uint32_t FLAG_USE_INT8 = 1u << 1;
-constexpr uint32_t FLAG_USE_FPGA = 1u << 2;
+constexpr uint32_t FLAG_KV_FP16   = 1u << 0;
+constexpr uint32_t FLAG_USE_INT8  = 1u << 1;
+constexpr uint32_t FLAG_USE_FPGA  = 1u << 2;
+constexpr uint32_t FLAG_CO_DECODE = 1u << 3;
 
 constexpr uint32_t BACKEND_ARM_FP32      = 0;
 constexpr uint32_t BACKEND_ARM_INT8_NEON = 1;

@@ -81,6 +81,77 @@ static void handle_client(int cfd, LlamaDecodeEngine& engine) {
     int pos = 0;
     int cur_token = 1;
 
+    if (hdr.cmd == CMD_STREAM_PREFILL_KV) {
+        const int prompt_len = static_cast<int>(hdr.prompt_len);
+        const bool is_co_decode = (hdr.flags & FLAG_CO_DECODE) != 0;
+        const size_t elem_bytes = kv_is_fp16 ? 2 : 4;
+        const size_t per_layer_bytes = static_cast<size_t>(2) * prompt_len * engine.cfg.kv_dim() * elem_bytes;
+        std::vector<uint8_t> layer_buf(per_layer_bytes);
+
+        auto t_kv0 = Clock::now();
+        for (int l = 0; l < engine.cfg.n_layers; ++l) {
+            if (!recv_exact(cfd, layer_buf.data(), per_layer_bytes)) return;
+            engine.load_kv_layer_from_buffer(l, layer_buf.data(), prompt_len, kv_is_fp16);
+        }
+        uint32_t streamed_first_tok = 1;
+        if (!recv_exact(cfd, &streamed_first_tok, sizeof(streamed_first_tok))) return;
+        kv_recv_us = us_since(t_kv0);
+
+        pos = prompt_len;
+        cur_token = static_cast<int>(streamed_first_tok);
+        int max_steps = static_cast<int>(hdr.max_new_tokens);
+        int limit = engine.cfg.seq_len - 1 - pos;
+        if (max_steps > limit) max_steps = limit;
+        if (max_steps < 0) max_steps = 0;
+
+        uint32_t n_generated = 0;
+        auto t_dec0 = Clock::now();
+        if (is_co_decode) {
+            for (int s = 0; s < max_steps; ++s) {
+                auto ts0 = Clock::now();
+                const float* hidden = engine.forward_layers_only(cur_token, pos, use_int8, use_fpga, backend_used);
+                uint32_t step_us = us_since(ts0);
+                if (!send_exact(cfd, &step_us, sizeof(step_us))) return;
+                if (!send_exact(cfd, hidden, static_cast<size_t>(engine.cfg.dim) * sizeof(float))) return;
+                uint32_t next_tok = 2;
+                if (!recv_exact(cfd, &next_tok, sizeof(next_tok))) return;
+                ++n_generated;
+                ++pos;
+                cur_token = static_cast<int>(next_tok);
+                if (next_tok == 2 || next_tok == TOKEN_DONE_SENTINEL) break;
+            }
+            uint32_t decode_total_us = us_since(t_dec0);
+            DecodeSummary sum{n_generated, kv_recv_us, 0, decode_total_us, backend_used, 0};
+            send_exact(cfd, &sum, sizeof(sum));
+        } else {
+            for (int s = 0; s < max_steps; ++s) {
+                auto ts0 = Clock::now();
+                int next_tok = engine.forward_step(cur_token, pos, use_int8, use_fpga, backend_used);
+                uint32_t step_us = us_since(ts0);
+                TokenFrame frame{static_cast<uint32_t>(next_tok), step_us};
+                if (!send_exact(cfd, &frame, sizeof(frame))) return;
+                ++n_generated;
+                ++pos;
+                cur_token = next_tok;
+                if (next_tok == 2) break;
+            }
+            uint32_t decode_total_us = us_since(t_dec0);
+            TokenFrame done_f{TOKEN_DONE_SENTINEL, 0};
+            DecodeSummary sum{n_generated, kv_recv_us, 0, decode_total_us, backend_used, 0};
+            send_exact(cfd, &done_f, sizeof(done_f));
+            send_exact(cfd, &sum, sizeof(sum));
+        }
+        std::printf(
+            "[STREAM-PD] co=%d prompt=%u gen=%u pipe_kv_ms=%.2f dec_ms=%.2f tps=%.2f backend=%u\n",
+            is_co_decode ? 1 : 0, hdr.prompt_len, n_generated, kv_recv_us / 1000.0,
+            us_since(t_dec0) / 1000.0,
+            (us_since(t_dec0) > 0) ? (n_generated * 1e6 / us_since(t_dec0)) : 0.0,
+            backend_used
+        );
+        std::fflush(stdout);
+        return;
+    }
+
     if (hdr.cmd == CMD_CO_DECODE_SESSION) {
         const int prompt_len = static_cast<int>(hdr.prompt_len);
         const size_t elem_bytes = kv_is_fp16 ? 2 : 4;
@@ -151,8 +222,11 @@ static void handle_client(int cfd, LlamaDecodeEngine& engine) {
 
         auto t_pf0 = Clock::now();
         int next_tok = 1;
-        for (int p = 0; p < prompt_len; ++p) {
-            next_tok = engine.forward_step(prompt_tokens[p], p, use_int8, use_fpga, backend_used);
+        for (int p = 0; p < prompt_len - 1; ++p) {
+            engine.forward_layers_only(prompt_tokens[p], p, use_int8, use_fpga, backend_used);
+        }
+        if (prompt_len > 0) {
+            next_tok = engine.forward_step(prompt_tokens[prompt_len - 1], prompt_len - 1, use_int8, use_fpga, backend_used);
         }
         prefill_us = us_since(t_pf0);
 

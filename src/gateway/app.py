@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 import sys
 import threading
@@ -22,7 +23,7 @@ UI_FILE = ROOT / "src" / "ui" / "index.html"
 app = FastAPI(title="RTX 4060 + PYNQ-Z2 Heterogeneous LLM Gateway")
 
 tokenizer = Llama2Tokenizer(MODEL_DIR / "tokenizer.bin")
-gpu_engine = GPULlama2Engine(MODEL_DIR / "stories15M.bin")
+gpu_engine = GPULlama2Engine(MODEL_DIR / "stories15M.bin", device=os.environ.get("HOST_DEVICE", "cuda"))
 pynq_client = PynqDecodeClient("192.168.2.99", 5000)
 gpu_lock = threading.Lock()
 
@@ -51,9 +52,10 @@ def status() -> dict:
         board_backend = s.backend_name
     except Exception:
         pass
+    bench_p3 = ROOT / "docs" / "bench_phase3_critical_path_v2.json"
     bench_p2 = ROOT / "docs" / "bench_phase2_fpga_accel.json"
     bench_p1 = ROOT / "docs" / "bench_phase1_tinystories15m.json"
-    bench_path = bench_p2 if bench_p2.exists() else bench_p1
+    bench_path = bench_p3 if bench_p3.exists() else (bench_p2 if bench_p2.exists() else bench_p1)
     bench = json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.exists() else None
     return {
         "gpu": str(gpu_engine.device),
@@ -115,6 +117,41 @@ def generate(req: GenerateReq):
                         "decode_tps": round(summary.decode_tps, 2),
                         "tokens": n_toks,
                     })
+            return
+
+        if req.mode == "hetero_stream_pd":
+            with gpu_lock:
+                pf_gen = gpu_engine.prefill_streaming(ids, kv_fp16=req.kv_fp16)
+                prev = ids[-1]
+                n_toks = 0
+                ttft_ms = 0.0
+                for ev in pynq_client.stream_pipelined_pd(
+                    ids, pf_gen, gpu_engine.cfg.dim,
+                    max_new_tokens=max_new, kv_fp16=req.kv_fp16,
+                    use_int8=req.use_int8, use_fpga=req.use_fpga,
+                    co_decode=True, lm_head_fn=gpu_engine.lm_head_argmax,
+                ):
+                    if ev[0] == "first":
+                        tok, ttft_ms = ev[1], ev[2]
+                        yield emit({"type": "token", "text": tokenizer.decode_token(prev, tok)})
+                        prev = tok
+                        n_toks = 1
+                    elif ev[0] == "token":
+                        tok = ev[1]
+                        if tok != 2:
+                            yield emit({"type": "token", "text": tokenizer.decode_token(prev, tok)})
+                            prev = tok
+                            n_toks += 1
+                    else:
+                        summary = ev[2]
+                        yield emit({
+                            "type": "done",
+                            "mode": f"Layer-Streaming Pipelined Co-Decode ({summary.backend_name})",
+                            "ttft_ms": round(ttft_ms, 2),
+                            "kv_ms": round(summary.kv_recv_us / 1000.0, 2),
+                            "decode_tps": round(summary.decode_tps, 2),
+                            "tokens": n_toks,
+                        })
             return
 
         if req.mode == "hetero_co_decode":

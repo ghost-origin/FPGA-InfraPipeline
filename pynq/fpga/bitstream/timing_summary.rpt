@@ -1,7 +1,7 @@
 Copyright 1986-2022 Xilinx, Inc. All Rights Reserved. Copyright 2022-2026 Advanced Micro Devices, Inc. All Rights Reserved.
 ---------------------------------------------------------------------------------------------------------------------------------------------
 | Tool Version : Vivado v.2026.1 (win64) Build 6511674 Tue Jun 16 11:02:23 MDT 2026
-| Date         : Fri Dec 18 19:53:40 2026
+| Date         : Fri Dec 18 21:04:42 2026
 | Host         : Ghost running 64-bit major release  (build 9200)
 | Command      : report_timing_summary -file G:/_fpga_build/vivado/timing_summary.rpt
 | Design       : design_1_wrapper
@@ -142,7 +142,7 @@ Table of Contents
 
     WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints  
     -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------     --------     --------  ----------------------  --------------------  
-      1.216        0.000                      0                81585        0.017        0.000                      0                81585        3.750        0.000                       0                 26438  
+      0.329        0.000                      0                88333        0.008        0.000                      0                88333        3.750        0.000                       0                 29209  
 
 
 All user specified timing constraints are met.
@@ -165,7 +165,7 @@ clk_fpga_0  {0.000 5.000}      10.000          100.000
 
 Clock             WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints  
 -----             -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------     --------     --------  ----------------------  --------------------  
-clk_fpga_0          1.216        0.000                      0                81585        0.017        0.000                      0                81585        3.750        0.000                       0                 26438  
+clk_fpga_0          0.329        0.000                      0                88333        0.008        0.000                      0                88333        3.750        0.000                       0                 29209  
 
 
 ------------------------------------------------------------------------------------------------
@@ -196,27 +196,27 @@ Path Group    From Clock    To Clock          WNS(ns)      TNS(ns)  TNS Failing 
 From Clock:  clk_fpga_0
   To Clock:  clk_fpga_0
 
-Setup :            0  Failing Endpoints,  Worst Slack        1.216ns,  Total Violation        0.000ns
-Hold  :            0  Failing Endpoints,  Worst Slack        0.017ns,  Total Violation        0.000ns
+Setup :            0  Failing Endpoints,  Worst Slack        0.329ns,  Total Violation        0.000ns
+Hold  :            0  Failing Endpoints,  Worst Slack        0.008ns,  Total Violation        0.000ns
 PW    :            0  Failing Endpoints,  Worst Slack        3.750ns,  Total Violation        0.000ns
 ---------------------------------------------------------------------------------------------------
 
 
 Max Delay Paths
 --------------------------------------------------------------------------------------
-Slack (MET) :             1.216ns  (required time - arrival time)
-  Source:                 design_1_i/rst_ps7_100M/U0/ACTIVE_LOW_PR_OUT_DFF[0].FDRE_PER_N/C
+Slack (MET) :             0.329ns  (required time - arrival time)
+  Source:                 design_1_i/gemv0/inst/grp_p_anonymous_namespace_load_input_x_fu_332/grp_p_anonymous_namespace_load_input_x_Pipeline_LOAD_XS_fu_122/sw_1_reg_340_pp0_iter1_reg_reg[1]/C
                             (rising edge-triggered cell FDRE clocked by clk_fpga_0  {rise@0.000ns fall@5.000ns period=10.000ns})
-  Destination:            design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/last_sect_reg/D
-                            (rising edge-triggered cell FDRE clocked by clk_fpga_0  {rise@0.000ns fall@5.000ns period=10.000ns})
+  Destination:            design_1_i/gemv0/inst/xs2_U/ram_reg_0_63_18_20/RAMA/WADR1
+                            (rising edge-triggered cell RAMD64E clocked by clk_fpga_0  {rise@0.000ns fall@5.000ns period=10.000ns})
   Path Group:             clk_fpga_0
   Path Type:              Setup (Max at Slow Process Corner)
   Requirement:            10.000ns  (clk_fpga_0 rise@10.000ns - clk_fpga_0 rise@0.000ns)
-  Data Path Delay:        8.366ns  (logic 0.580ns (6.933%)  route 7.786ns (93.067%))
-  Logic Levels:           1  (LUT5=1)
-  Clock Path Skew:        -0.293ns (DCD - SCD + CPR)
-    Destination Clock Delay (DCD):    2.713ns = ( 12.713 - 10.000 ) 
-    Source Clock Delay      (SCD):    3.135ns
+  Data Path Delay:        9.364ns  (logic 0.518ns (5.532%)  route 8.846ns (94.468%))
+  Logic Levels:           0  
+  Clock Path Skew:        -0.211ns (DCD - SCD + CPR)
+    Destination Clock Delay (DCD):    2.664ns = ( 12.665 - 10.000 ) 
+    Source Clock Delay      (SCD):    3.004ns
     Clock Pessimism Removal (CPR):    0.129ns
   Clock Uncertainty:      0.154ns  ((TSJ^2 + TIJ^2)^1/2 + DJ) / 2 + PE
     Total System Jitter     (TSJ):    0.071ns
@@ -231,14 +231,12 @@ Slack (MET) :             1.216ns  (required time - arrival time)
     PS7_X0Y0             PS7                          0.000     0.000 r  design_1_i/ps7/inst/PS7_i/FCLKCLK[0]
                          net (fo=1, routed)           1.193     1.193    design_1_i/ps7/inst/FCLK_CLK_unbuffered[0]
     BUFGCTRL_X0Y16       BUFG (Prop_bufg_I_O)         0.101     1.294 r  design_1_i/ps7/inst/buffer_fclk_clk_0.FCLK_CLK_0_BUFG/O
-                         net (fo=26466, routed)       1.841     3.135    design_1_i/rst_ps7_100M/U0/slowest_sync_clk
-    SLICE_X40Y109        FDRE                                         r  design_1_i/rst_ps7_100M/U0/ACTIVE_LOW_PR_OUT_DFF[0].FDRE_PER_N/C
+                         net (fo=29233, routed)       1.710     3.004    design_1_i/gemv0/inst/grp_p_anonymous_namespace_load_input_x_fu_332/grp_p_anonymous_namespace_load_input_x_Pipeline_LOAD_XS_fu_122/ap_clk
+    SLICE_X54Y23         FDRE                                         r  design_1_i/gemv0/inst/grp_p_anonymous_namespace_load_input_x_fu_332/grp_p_anonymous_namespace_load_input_x_Pipeline_LOAD_XS_fu_122/sw_1_reg_340_pp0_iter1_reg_reg[1]/C
   -------------------------------------------------------------------    -------------------
-    SLICE_X40Y109        FDRE (Prop_fdre_C_Q)         0.456     3.591 r  design_1_i/rst_ps7_100M/U0/ACTIVE_LOW_PR_OUT_DFF[0].FDRE_PER_N/Q
-                         net (fo=89, routed)          7.786    11.377    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/rs_req/ap_rst_n
-    SLICE_X80Y80         LUT5 (Prop_lut5_I0_O)        0.124    11.501 r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/rs_req/last_sect_i_1__3/O
-                         net (fo=1, routed)           0.000    11.501    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/rs_req_n_4
-    SLICE_X80Y80         FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/last_sect_reg/D
+    SLICE_X54Y23         FDRE (Prop_fdre_C_Q)         0.518     3.522 r  design_1_i/gemv0/inst/grp_p_anonymous_namespace_load_input_x_fu_332/grp_p_anonymous_namespace_load_input_x_Pipeline_LOAD_XS_fu_122/sw_1_reg_340_pp0_iter1_reg_reg[1]/Q
+                         net (fo=880, routed)         8.846    12.368    design_1_i/gemv0/inst/xs2_U/ram_reg_0_63_18_20/ADDRD1
+    SLICE_X34Y30         RAMD64E                                      r  design_1_i/gemv0/inst/xs2_U/ram_reg_0_63_18_20/RAMA/WADR1
   -------------------------------------------------------------------    -------------------
 
                          (clock clk_fpga_0 rise edge)
@@ -246,16 +244,17 @@ Slack (MET) :             1.216ns  (required time - arrival time)
     PS7_X0Y0             PS7                          0.000    10.000 r  design_1_i/ps7/inst/PS7_i/FCLKCLK[0]
                          net (fo=1, routed)           1.088    11.088    design_1_i/ps7/inst/FCLK_CLK_unbuffered[0]
     BUFGCTRL_X0Y16       BUFG (Prop_bufg_I_O)         0.091    11.179 r  design_1_i/ps7/inst/buffer_fclk_clk_0.FCLK_CLK_0_BUFG/O
-                         net (fo=26466, routed)       1.534    12.713    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/ap_clk
-    SLICE_X80Y80         FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/last_sect_reg/C
-                         clock pessimism              0.129    12.842    <hidden>
-                         clock uncertainty           -0.154    12.688    <hidden>
-    SLICE_X80Y80         FDRE (Setup_fdre_C_D)        0.029    12.717    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/last_sect_reg
+                         net (fo=29233, routed)       1.485    12.665    design_1_i/gemv0/inst/xs2_U/ram_reg_0_63_18_20/WCLK
+    SLICE_X34Y30         RAMD64E                                      r  design_1_i/gemv0/inst/xs2_U/ram_reg_0_63_18_20/RAMA/CLK
+                         clock pessimism              0.129    12.793    <hidden>
+                         clock uncertainty           -0.154    12.639    <hidden>
+    SLICE_X34Y30         RAMD64E (Setup_ramd64e_CLK_WADR1)
+                                                      0.058    12.697    design_1_i/gemv0/inst/xs2_U/ram_reg_0_63_18_20/RAMA
   -------------------------------------------------------------------
-                         required time                         12.717    <hidden>
-                         arrival time                         -11.501    <hidden>
+                         required time                         12.697    <hidden>
+                         arrival time                         -12.368    <hidden>
   -------------------------------------------------------------------
-                         slack                                  1.216    <hidden>
+                         slack                                  0.329    <hidden>
 
 
 
@@ -263,19 +262,19 @@ Slack (MET) :             1.216ns  (required time - arrival time)
 
 Min Delay Paths
 --------------------------------------------------------------------------------------
-Slack (MET) :             0.017ns  (arrival time - required time)
-  Source:                 design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/sect_addr_buf_reg[7]/C
+Slack (MET) :             0.008ns  (arrival time - required time)
+  Source:                 design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_reg[10]/C
                             (rising edge-triggered cell FDRE clocked by clk_fpga_0  {rise@0.000ns fall@5.000ns period=10.000ns})
-  Destination:            design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/could_multi_bursts.burst_addr_reg[7]/D
+  Destination:            design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[16]/D
                             (rising edge-triggered cell FDRE clocked by clk_fpga_0  {rise@0.000ns fall@5.000ns period=10.000ns})
   Path Group:             clk_fpga_0
   Path Type:              Hold (Min at Fast Process Corner)
   Requirement:            0.000ns  (clk_fpga_0 rise@0.000ns - clk_fpga_0 rise@0.000ns)
-  Data Path Delay:        0.348ns  (logic 0.141ns (40.524%)  route 0.207ns (59.476%))
-  Logic Levels:           0  
-  Clock Path Skew:        0.265ns (DCD - SCD - CPR)
-    Destination Clock Delay (DCD):    1.184ns
-    Source Clock Delay      (SCD):    0.884ns
+  Data Path Delay:        0.492ns  (logic 0.390ns (79.279%)  route 0.102ns (20.721%))
+  Logic Levels:           4  (CARRY4=3 LUT3=1)
+  Clock Path Skew:        0.350ns (DCD - SCD - CPR)
+    Destination Clock Delay (DCD):    1.305ns
+    Source Clock Delay      (SCD):    0.920ns
     Clock Pessimism Removal (CPR):    0.035ns
 
     Location             Delay type                Incr(ns)  Path(ns)    Netlist Resource(s)
@@ -285,12 +284,23 @@ Slack (MET) :             0.017ns  (arrival time - required time)
     PS7_X0Y0             PS7                          0.000     0.000 r  design_1_i/ps7/inst/PS7_i/FCLKCLK[0]
                          net (fo=1, routed)           0.310     0.310    design_1_i/ps7/inst/FCLK_CLK_unbuffered[0]
     BUFGCTRL_X0Y16       BUFG (Prop_bufg_I_O)         0.026     0.336 r  design_1_i/ps7/inst/buffer_fclk_clk_0.FCLK_CLK_0_BUFG/O
-                         net (fo=26466, routed)       0.548     0.884    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/ap_clk
-    SLICE_X51Y86         FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/sect_addr_buf_reg[7]/C
+                         net (fo=29233, routed)       0.584     0.920    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/ap_clk
+    SLICE_X83Y98         FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_reg[10]/C
   -------------------------------------------------------------------    -------------------
-    SLICE_X51Y86         FDRE (Prop_fdre_C_Q)         0.141     1.025 r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/sect_addr_buf_reg[7]/Q
-                         net (fo=1, routed)           0.207     1.232    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/sect_addr_buf_reg_n_0_[7]
-    SLICE_X48Y84         FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/could_multi_bursts.burst_addr_reg[7]/D
+    SLICE_X83Y98         FDRE (Prop_fdre_C_Q)         0.141     1.061 f  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_reg[10]/Q
+                         net (fo=2, routed)           0.101     1.162    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total[10]
+    SLICE_X82Y98         LUT3 (Prop_lut3_I2_O)        0.045     1.207 r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf[8]_i_3__1/O
+                         net (fo=1, routed)           0.000     1.207    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf[8]_i_3__1_n_0
+    SLICE_X82Y98         CARRY4 (Prop_carry4_S[2]_CO[3])
+                                                      0.111     1.318 r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[8]_i_1__1/CO[3]
+                         net (fo=1, routed)           0.000     1.318    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[8]_i_1__1_n_0
+    SLICE_X82Y99         CARRY4 (Prop_carry4_CI_CO[3])
+                                                      0.040     1.358 r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[12]_i_1__1/CO[3]
+                         net (fo=1, routed)           0.001     1.359    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[12]_i_1__1_n_0
+    SLICE_X82Y100        CARRY4 (Prop_carry4_CI_O[0])
+                                                      0.053     1.412 r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[16]_i_1__1/O[0]
+                         net (fo=1, routed)           0.000     1.412    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[16]_i_1__1_n_7
+    SLICE_X82Y100        FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[16]/D
   -------------------------------------------------------------------    -------------------
 
                          (clock clk_fpga_0 rise edge)
@@ -298,15 +308,15 @@ Slack (MET) :             0.017ns  (arrival time - required time)
     PS7_X0Y0             PS7                          0.000     0.000 r  design_1_i/ps7/inst/PS7_i/FCLKCLK[0]
                          net (fo=1, routed)           0.337     0.337    design_1_i/ps7/inst/FCLK_CLK_unbuffered[0]
     BUFGCTRL_X0Y16       BUFG (Prop_bufg_I_O)         0.029     0.366 r  design_1_i/ps7/inst/buffer_fclk_clk_0.FCLK_CLK_0_BUFG/O
-                         net (fo=26466, routed)       0.818     1.184    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/ap_clk
-    SLICE_X48Y84         FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/could_multi_bursts.burst_addr_reg[7]/C
-                         clock pessimism             -0.035     1.149    <hidden>
-    SLICE_X48Y84         FDRE (Hold_fdre_C_D)         0.066     1.215    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_read/rreq_burst_conv/burst_sequential/could_multi_bursts.burst_addr_reg[7]
+                         net (fo=29233, routed)       0.939     1.305    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/ap_clk
+    SLICE_X82Y100        FDRE                                         r  design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[16]/C
+                         clock pessimism             -0.035     1.270    <hidden>
+    SLICE_X82Y100        FDRE (Hold_fdre_C_D)         0.134     1.404    design_1_i/gemv0/inst/gmem2_m_axi_U/bus_write/wreq_burst_conv/burst_sequential/sect_total_buf_reg[16]
   -------------------------------------------------------------------
-                         required time                         -1.215    <hidden>
-                         arrival time                           1.232    <hidden>
+                         required time                         -1.404    <hidden>
+                         arrival time                           1.412    <hidden>
   -------------------------------------------------------------------
-                         slack                                  0.017    <hidden>
+                         slack                                  0.008    <hidden>
 
 
 
@@ -320,9 +330,9 @@ Period(ns):         10.000
 Sources:            { design_1_i/ps7/inst/PS7_i/FCLKCLK[0] }
 
 Check Type        Corner  Lib Pin      Reference Pin  Required(ns)  Actual(ns)  Slack(ns)  Location     Pin
-Min Period        n/a     DSP48E1/CLK  n/a            3.884         10.000      6.116      DSP48_X1Y9   design_1_i/gemv0/inst/grp_p_anonymous_namespace_compute_all_channels_fu_273/p_anonymous_namespace_run_channel_0_U0/grp_p_anonymous_namespace_run_channel_0_Pipeline_DOT_LOOP_fu_237/mac_muladd_8s_8s_16s_17_4_1_U48/q8_gemv_accel_mac_muladd_8s_8s_16s_17_4_1_DSP48_0_U/m_reg_reg/CLK
-Low Pulse Width   Slow    RAMD64E/CLK  n/a            1.250         5.000       3.750      SLICE_X46Y8  design_1_i/gemv0/inst/grp_p_anonymous_namespace_compute_all_channels_fu_273/p_anonymous_namespace_run_channel_0_U0/row_ws_1_U/ram_reg_0_63_0_2/RAMA/CLK
-High Pulse Width  Slow    RAMD64E/CLK  n/a            1.250         5.000       3.750      SLICE_X46Y8  design_1_i/gemv0/inst/grp_p_anonymous_namespace_compute_all_channels_fu_273/p_anonymous_namespace_run_channel_0_U0/row_ws_1_U/ram_reg_0_63_0_2/RAMA/CLK
+Min Period        n/a     DSP48E1/CLK  n/a            3.884         10.000      6.116      DSP48_X1Y7   design_1_i/gemv0/inst/grp_p_anonymous_namespace_compute_all_channels_fu_353/p_anonymous_namespace_run_channel_dataflow_0_U0/p_anonymous_namespace_int8_dot_stage_0_U0/grp_p_anonymous_namespace_int8_dot_stage_0_Pipeline_DOT_FLAT_fu_80/mac_muladd_8s_8s_16s_17_4_1_U54/q8_gemv_accel_mac_muladd_8s_8s_16s_17_4_1_DSP48_0_U/m_reg_reg/CLK
+Low Pulse Width   Slow    RAMD64E/CLK  n/a            1.250         5.000       3.750      SLICE_X14Y0  design_1_i/gemv0/inst/grp_p_anonymous_namespace_compute_all_channels_fu_353/p_anonymous_namespace_run_channel_dataflow_0_U0/p_anonymous_namespace_int8_dot_stage_0_U0/grp_p_anonymous_namespace_int8_dot_stage_0_Pipeline_DOT_FLAT_fu_80/row_ws_4_U/ram_reg_0_63_0_2/RAMA/CLK
+High Pulse Width  Slow    RAMD64E/CLK  n/a            1.250         5.000       3.750      SLICE_X14Y0  design_1_i/gemv0/inst/grp_p_anonymous_namespace_compute_all_channels_fu_353/p_anonymous_namespace_run_channel_dataflow_0_U0/p_anonymous_namespace_int8_dot_stage_0_U0/grp_p_anonymous_namespace_int8_dot_stage_0_Pipeline_DOT_FLAT_fu_80/row_ws_4_U/ram_reg_0_63_0_2/RAMA/CLK
 
 
 

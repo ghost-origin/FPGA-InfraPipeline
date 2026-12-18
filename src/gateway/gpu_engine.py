@@ -131,6 +131,58 @@ class GPULlama2Engine:
         return int(torch.argmax(logits).item())
 
     @torch.inference_mode()
+    def prefill_streaming(self, prompt_tokens: list[int], kv_fp16: bool = True):
+        """Layer-by-layer streaming prefill: yields ('kv_layer', l, bytes) after EACH layer
+        so Ethernet transfer & board FP16->FP32 conversion overlap with layer l+1 prefill."""
+        c = self.cfg
+        t_len = len(prompt_tokens)
+        if t_len == 0 or t_len >= c.seq_len:
+            raise ValueError(f"prompt_len={t_len} out of range (1..{c.seq_len - 1})")
+
+        self._sync()
+        t0 = time.perf_counter()
+
+        tok_t = torch.tensor(prompt_tokens, dtype=torch.long, device=self.device)
+        x = self.token_embedding[tok_t]
+        kv_dtype = torch.float16 if kv_fp16 else torch.float32
+        head_size = c.head_size
+        kv_mul = c.n_heads // c.n_kv_heads
+        causal_mask = torch.triu(
+            torch.full((t_len, t_len), float("-inf"), device=self.device, dtype=torch.float32),
+            diagonal=1,
+        )
+        scale = 1.0 / math.sqrt(head_size)
+
+        for l in range(c.n_layers):
+            xb = self._rms_norm(x, self.rms_att_weight[l])
+            q = self._apply_rope(F.linear(xb, self.wq[l]).view(t_len, c.n_heads, head_size), 0)
+            k = self._apply_rope(F.linear(xb, self.wk[l]).view(t_len, c.n_kv_heads, head_size), 0)
+            v = F.linear(xb, self.wv[l]).view(t_len, c.n_kv_heads, head_size)
+
+            # Immediately pack & yield this layer's KV before even finishing FFN/next layer!
+            layer_kv = torch.stack(
+                (k.reshape(t_len, c.kv_dim).to(kv_dtype), v.reshape(t_len, c.kv_dim).to(kv_dtype)),
+                dim=0,
+            ).cpu().numpy()
+            yield ("kv_layer", l, np.ascontiguousarray(layer_kv).tobytes())
+
+            qh = q.transpose(0, 1)
+            kh = k.repeat_interleave(kv_mul, dim=1).transpose(0, 1)
+            vh = v.repeat_interleave(kv_mul, dim=1).transpose(0, 1)
+            att = F.softmax(torch.matmul(qh, kh.transpose(-2, -1)) * scale + causal_mask, dim=-1)
+            out = torch.matmul(att, vh).transpose(0, 1).contiguous().view(t_len, c.dim)
+            x = x + F.linear(out, self.wo[l])
+
+            xb = self._rms_norm(x, self.rms_ffn_weight[l])
+            x = x + F.linear(F.silu(F.linear(xb, self.w1[l])) * F.linear(xb, self.w3[l]), self.w2[l])
+
+        last_x = self._rms_norm(x[-1], self.rms_final_weight)
+        logits = F.linear(last_x, self.wcls)
+        first_token = int(torch.argmax(logits).item())
+        self._sync()
+        yield ("done", first_token, (time.perf_counter() - t0) * 1000.0)
+
+    @torch.inference_mode()
     def prefill(self, prompt_tokens: list[int], kv_fp16: bool = True) -> PrefillResult:
         """Parallel batched prefill on GPU; returns exact KV cache and first next token."""
         c = self.cfg
