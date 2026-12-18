@@ -1,0 +1,37 @@
+{
+  "board_ping": {
+    "backend": "ARM_INT8_NEON",
+    "seq_len": 256
+  },
+  "alignment": {
+    "prompt_tokens": 18,
+    "fp32_exact_match": "65/65",
+    "q8_match": "64/65",
+    "pynq_fp32_tps": 11.11,
+    "pynq_q8_tps": 23.07,
+    "kv_fp32_bytes": 248832,
+    "kv_fp16_bytes": 124416,
+    "kv_fp32_recv_ms": 5.91,
+    "kv_fp16_recv_ms": 4.55
+  },
+  "pd_disaggregation": {
+    "prompt_tokens": 68,
+    "kv_fp16_kb": 459.0,
+    "standalone_ttft_ms": 2893.06,
+    "standalone_decode_tps": 22.41,
+    "gpu_prefill_ms": 18.21,
+    "eth_kv_send_ms": 14.05,
+    "board_kv_load_ms": 16.87,
+    "disagg_ttft_ms": 32.73,
+    "ttft_speedup": 88.38,
+    "disagg_decode_tps": 22.41
+  },
+  "concurrent_tps": {
+    "window_s": 6.0,
+    "gpu_only_tps": 206.17,
+    "hetero_gpu_lane_tps": 205.5,
+    "hetero_pynq_lane_tps": 22.5,
+    "hetero_total_tps": 228.0,
+    "net_tps_gain_pct": 10.59
+  }
+}
