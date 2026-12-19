@@ -10,14 +10,16 @@ ifeq ($(findstring arm,$(UNAME_M)),arm)
 	endif
 endif
 
-TARGET := decode_server
-SRCS := decode_server.cpp
-HDRS := protocol.hpp gemv_backend.hpp llama_engine.hpp fpga_gemv_driver.hpp
+TARGETS := decode_server tensor_server
+HDRS := protocol.hpp tensor_protocol.hpp gemv_backend.hpp llama_engine.hpp fpga_gemv_driver.hpp
 
-all: $(TARGET)
+all: $(TARGETS)
 
-$(TARGET): $(SRCS) $(HDRS)
-	$(CXX) $(CXXFLAGS) -o $@ $(SRCS) $(LDFLAGS)
+decode_server: decode_server.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) -o $@ decode_server.cpp $(LDFLAGS)
+
+tensor_server: tensor_server.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) -o $@ tensor_server.cpp $(LDFLAGS)
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGETS)

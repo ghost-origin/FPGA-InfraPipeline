@@ -36,3 +36,8 @@ pynq/src/cpp_engine/build/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Stress-test sample PDFs and isolated pipeline outputs
+samples/*.pdf
+output/
+tmp/

@@ -76,18 +76,31 @@
 // 0x84 : Data signal of rows_per_ch
 //        bit 31~0 - rows_per_ch[31:0] (Read/Write)
 // 0x88 : reserved
-// 0x8c : Data signal of argmax_only
-//        bit 31~0 - argmax_only[31:0] (Read/Write)
+// 0x8c : Data signal of batch_size
+//        bit 31~0 - batch_size[31:0] (Read/Write)
 // 0x90 : reserved
-// 0x94 : Data signal of best_idx
-//        bit 31~0 - best_idx[31:0] (Read)
-// 0x98 : Control signal of best_idx
-//        bit 0  - best_idx_ap_vld (Read/COR)
+// 0x94 : Data signal of act_mode
+//        bit 31~0 - act_mode[31:0] (Read/Write)
+// 0x98 : reserved
+// 0x9c : Data signal of best_idx0
+//        bit 31~0 - best_idx0[31:0] (Read)
+// 0xa0 : Control signal of best_idx0
+//        bit 0  - best_idx0_ap_vld (Read/COR)
 //        others - reserved
-// 0xa4 : Data signal of best_val
-//        bit 31~0 - best_val[31:0] (Read)
-// 0xa8 : Control signal of best_val
-//        bit 0  - best_val_ap_vld (Read/COR)
+// 0xac : Data signal of best_idx1
+//        bit 31~0 - best_idx1[31:0] (Read)
+// 0xb0 : Control signal of best_idx1
+//        bit 0  - best_idx1_ap_vld (Read/COR)
+//        others - reserved
+// 0xbc : Data signal of best_idx2
+//        bit 31~0 - best_idx2[31:0] (Read)
+// 0xc0 : Control signal of best_idx2
+//        bit 0  - best_idx2_ap_vld (Read/COR)
+//        others - reserved
+// 0xcc : Data signal of best_idx3
+//        bit 31~0 - best_idx3[31:0] (Read)
+// 0xd0 : Control signal of best_idx3
+//        bit 0  - best_idx3_ap_vld (Read/COR)
 //        others - reserved
 // (SC = Self Clear, COR = Clear on Read, TOW = Toggle on Write, COH = Clear on Handshake)
 
@@ -117,12 +130,20 @@
 #define XQ8_GEMV_ACCEL_CONTROL_BITS_N_DATA           32
 #define XQ8_GEMV_ACCEL_CONTROL_ADDR_ROWS_PER_CH_DATA 0x84
 #define XQ8_GEMV_ACCEL_CONTROL_BITS_ROWS_PER_CH_DATA 32
-#define XQ8_GEMV_ACCEL_CONTROL_ADDR_ARGMAX_ONLY_DATA 0x8c
-#define XQ8_GEMV_ACCEL_CONTROL_BITS_ARGMAX_ONLY_DATA 32
-#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX_DATA    0x94
-#define XQ8_GEMV_ACCEL_CONTROL_BITS_BEST_IDX_DATA    32
-#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX_CTRL    0x98
-#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_VAL_DATA    0xa4
-#define XQ8_GEMV_ACCEL_CONTROL_BITS_BEST_VAL_DATA    32
-#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_VAL_CTRL    0xa8
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BATCH_SIZE_DATA  0x8c
+#define XQ8_GEMV_ACCEL_CONTROL_BITS_BATCH_SIZE_DATA  32
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_ACT_MODE_DATA    0x94
+#define XQ8_GEMV_ACCEL_CONTROL_BITS_ACT_MODE_DATA    32
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX0_DATA   0x9c
+#define XQ8_GEMV_ACCEL_CONTROL_BITS_BEST_IDX0_DATA   32
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX0_CTRL   0xa0
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX1_DATA   0xac
+#define XQ8_GEMV_ACCEL_CONTROL_BITS_BEST_IDX1_DATA   32
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX1_CTRL   0xb0
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX2_DATA   0xbc
+#define XQ8_GEMV_ACCEL_CONTROL_BITS_BEST_IDX2_DATA   32
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX2_CTRL   0xc0
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX3_DATA   0xcc
+#define XQ8_GEMV_ACCEL_CONTROL_BITS_BEST_IDX3_DATA   32
+#define XQ8_GEMV_ACCEL_CONTROL_ADDR_BEST_IDX3_CTRL   0xd0
 

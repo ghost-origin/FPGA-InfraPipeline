@@ -1,0 +1,841 @@
+"""Isolated pure PDF-to-Markdown pipeline comparing Serial Baseline vs CPM 3-Tier + FPGA_torch.
+
+Strictly NO AI summary, NO auto-classification, NO dsh/Agent calls, and NO desktop writes.
+Outputs pure <stem>.md, images/, and json/ strictly under the caller-provided out_root.
+"""
+
+from __future__ import annotations
+
+import gc
+import importlib.util
+import json
+import os
+import queue
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+import numpy as np
+import pypdfium2 as pdfium
+import torch
+
+from mineru.backend.hybrid.hybrid_analyze import (
+    LAYOUT_BASE_BATCH_SIZE,
+    MFR_BASE_BATCH_SIZE,
+    _build_inline_formula_inputs,
+    _close_images,
+    _formula_item_to_pixel_bbox,
+    _merge_page_sidecar_items,
+    _normalize_bbox,
+    _process_ocr_and_formulas,
+    _should_enable_vlm_ocr,
+    get_batch_ratio,
+    mask_image_regions,
+    not_extract_list,
+    ocr_classify,
+    ocr_det,
+)
+from mineru.backend.hybrid.hybrid_model_output_to_middle_json import (
+    append_page_model_list_to_middle_json,
+    finalize_middle_json,
+    init_middle_json,
+)
+from mineru.backend.pipeline.model_init import HybridModelSingleton, MineruHybridModel
+from mineru.backend.vlm.vlm_analyze import ModelSingleton, predictor_execution_guard
+from mineru.backend.vlm.vlm_middle_json_mkcontent import union_make as vlm_union_make
+from mineru.cli.common import read_fn
+from mineru.data.data_reader_writer import FileBasedDataWriter
+from mineru.utils.config_reader import get_device
+from mineru.utils.enum_class import ImageType, MakeMode
+from mineru.utils.model_utils import clean_memory
+from mineru.utils.ocr_utils import OcrConfidence
+from mineru.utils.pdf_image_tools import load_images_from_pdf_doc
+from mineru.utils.pdfium_guard import (
+    close_pdfium_document,
+    get_pdfium_document_page_count,
+    open_pdfium_document,
+)
+
+_LAYOUT_MOD = None
+
+
+def _load_local_layout_module():
+    global _LAYOUT_MOD
+    if _LAYOUT_MOD is not None:
+        return _LAYOUT_MOD
+    path = Path(__file__).resolve().parent / "_apply_layout.py"
+    spec = importlib.util.spec_from_file_location("_local_apply_layout", str(path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load local layout renderer: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _LAYOUT_MOD = mod
+    return mod
+
+
+def _configure_tf32() -> None:
+    try:
+        if torch.cuda.is_available():
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+    except Exception:
+        pass
+
+
+class VramMonitor:
+    """Background pynvml sampler tracking true whole-card GPU VRAM peak (MiB)."""
+
+    def __init__(self, interval_s: float = 0.25) -> None:
+        self.interval_s = interval_s
+        self.peak_mb = 0.0
+        self.samples_mb: list[float] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._handle = None
+        self._nvml = None
+
+    def start(self) -> None:
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            self._nvml = pynvml
+            self._handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        except Exception:
+            self._nvml = None
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                used = self._nvml.nvmlDeviceGetMemoryInfo(self._handle).used / (1024 ** 2)
+                self.samples_mb.append(used)
+                if used > self.peak_mb:
+                    self.peak_mb = used
+            except Exception:
+                pass
+            self._stop.wait(self.interval_s)
+
+    def stop(self) -> float:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        return round(self.peak_mb, 1)
+
+
+@dataclass
+class ChunkTiming:
+    doc: str
+    chunk_idx: int
+    pages: int
+    s0_ms: float = 0.0
+    s1_vlm_ms: float = 0.0
+    s2_layout_ms: float = 0.0
+    s3_mfr_ms: float = 0.0
+    s4_ocr_ms: float = 0.0
+    s5_middle_ms: float = 0.0
+    t_s1_start: float = 0.0
+    t_s1_end: float = 0.0
+
+
+@dataclass
+class DocSummary:
+    doc: str
+    pages: int
+    md_path: str
+    md_chars: int
+    inline_formulas: int
+    display_formulas: int
+    s6_render_ms: float
+
+
+@dataclass
+class PipelineRunReport:
+    mode: str
+    chunk_size: int
+    total_pages: int
+    total_wall_s: float
+    init_s: float
+    exec_s: float
+    sec_per_page_total: float
+    sec_per_page_exec: float
+    peak_vram_mb: float
+    vlm_busy_s: float
+    vlm_duty_pct: float
+    vlm_cache_ratio: float
+    sidecar_device: str
+    fpga_stats: dict = field(default_factory=dict)
+    chunks: list[dict] = field(default_factory=list)
+    docs: list[dict] = field(default_factory=list)
+
+
+def _render_pure_markdown(middle_json: dict, doc_out_dir: Path, pdf_stem: str) -> DocSummary:
+    """Write json/<stem>_content_list_v2.json and render pure <stem>.md via local _apply_layout.py."""
+    t0 = time.perf_counter()
+    json_dir = doc_out_dir / "json"
+    json_dir.mkdir(parents=True, exist_ok=True)
+    pdf_info = middle_json["pdf_info"]
+    content_list_v2 = vlm_union_make(pdf_info, MakeMode.CONTENT_LIST_V2, "images")
+    json_path = json_dir / f"{pdf_stem}_content_list_v2.json"
+    json_path.write_text(json.dumps(content_list_v2, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    layout = _load_local_layout_module()
+    layout.extract_image_data(content_list_v2)
+    rendered_pages = []
+    for p_idx, page in enumerate(content_list_v2):
+        rendered = layout.render_page(page, page_index=p_idx)
+        rendered_pages.append(layout.add_page_marker(rendered, p_idx + 1))
+    md_text = "\n\n---\n\n".join(rendered_pages)
+    md_text = re.sub(r"\n{3,}", "\n\n", md_text)
+    md_path = doc_out_dir / f"{pdf_stem}.md"
+    md_path.write_text(md_text, encoding="utf-8")
+    render_ms = (time.perf_counter() - t0) * 1000.0
+
+    display_cnt = len(re.findall(r"\$\$[\s\S]*?\$\$", md_text))
+    stripped = re.sub(r"\$\$[\s\S]*?\$\$", "", md_text)
+    inline_cnt = len(re.findall(r"\$[^$\n]+?\$", stripped))
+    return DocSummary(
+        doc=pdf_stem,
+        pages=len(content_list_v2),
+        md_path=str(md_path),
+        md_chars=len(md_text),
+        inline_formulas=inline_cnt,
+        display_formulas=display_cnt,
+        s6_render_ms=round(render_ms, 1),
+    )
+
+
+def _init_cpu_hybrid_models(lang: str = "ch", inline_formula_enable: bool = True, fpga_device=None):
+    """Initialize all sidecar models on CPU (0 MB GPU VRAM) using already-cached weights,
+    then optionally offload ReadingOrder + UniMERNet 8L Decoder to PYNQ-Z2 via fpga_torch."""
+    import mineru.model.ocr.pytorch_paddle as pp_mod
+
+    orig_device_mode = os.environ.get("MINERU_DEVICE_MODE")
+    orig_get_params = pp_mod.get_model_params
+
+    def _patched_get_params(req_lang, cfg):
+        if req_lang == "ch_lite":
+            # Map to already-downloaded local ch weights on CPU (no network download!)
+            return (
+                "ch_PP-OCRv5_det_infer.pth",
+                "ch_PP-OCRv4_rec_server_doc_infer.pth",
+                "ppocrv4_doc_dict.txt",
+            )
+        return orig_get_params(req_lang, cfg)
+
+    os.environ["MINERU_DEVICE_MODE"] = "cpu"
+    pp_mod.get_model_params = _patched_get_params
+    try:
+        hybrid_model = MineruHybridModel(device="cpu", lang=lang, formula_enable=inline_formula_enable)
+    finally:
+        pp_mod.get_model_params = orig_get_params
+        if orig_device_mode is None:
+            os.environ.pop("MINERU_DEVICE_MODE", None)
+        else:
+            os.environ["MINERU_DEVICE_MODE"] = orig_device_mode
+
+    fpga_report = {"enabled": False}
+    if fpga_device is not None:
+        from src.fpga_torch import offload_module
+
+        fpga_device.reset_pool()
+        fpga_device.reset_telemetry()
+        ro_rep = offload_module(
+            hybrid_model.layout_model.model.reading_order,
+            fpga_device,
+            min_params=65536,
+            fuse_ffn=True,
+            max_cma_mb=98.0,
+        )
+        dec_core = hybrid_model.mfr_model.model.decoder.model.decoder
+        dec_core.eval()
+        dec_rep = offload_module(
+            dec_core,
+            fpga_device,
+            min_params=65536,
+            fuse_ffn=True,
+            max_cma_mb=98.0,
+        )
+        fpga_report = {
+            "enabled": True,
+            "reading_order_linears": ro_rep.offloaded_linear,
+            "unimernet_decoder_linears": dec_rep.offloaded_linear,
+            "unimernet_fused_ffn": dec_rep.fused_ffn_pairs,
+            "params_offloaded_m": round((ro_rep.params_offloaded + dec_rep.params_offloaded) / 1e6, 2),
+            "cma_used_mb": round(dec_rep.cma_used_mb, 2),
+            "skipped_cma_budget": ro_rep.skipped_cma_budget + dec_rep.skipped_cma_budget,
+        }
+    return hybrid_model, fpga_report
+
+
+def _init_slack_hybrid_models(
+    lang: str = "ch",
+    inline_formula_enable: bool = True,
+    fpga_device=None,
+    fpga_max_batch: int | None = None,
+    profile_name: str = "slack",
+):
+    """Initialize HybridModel on CUDA (batch_ratio=1, keeping ocr_rec on GPU for fast crop rec)
+    and offload slack-budgeted fused Transformer FFN blocks to PYNQ-Z2 v3."""
+    from src.fpga_torch import offload_module
+
+    os.environ["MINERU_HYBRID_BATCH_RATIO"] = "1"
+    hybrid_model = MineruHybridModel(device="cuda", lang=lang, formula_enable=inline_formula_enable)
+
+    # Keep PaddleOCR text_recognizer on CUDA: 90-page stress test showed CPU ocr_rec is ~690x slower
+    # (255s vs 0.37s for 93 figure/table crops in 03_gear_design_29p).
+    ocr_rec_cpu = False
+
+    fpga_report = {"enabled": False, "ocr_rec_cpu": ocr_rec_cpu}
+    if fpga_device is not None:
+        fpga_device.reset_pool()
+        fpga_device.reset_telemetry()
+
+        # Keep PP-DocLayoutV2 ReadingOrder (B=1208 prefill-scale) on GPU;
+        # offload pure decode-regime UniMERNet-small Decoder layers.7 FusedFFN to PYNQ-Z2 v3.
+        dec_core = hybrid_model.mfr_model.model.decoder.model.decoder
+        dec_core.eval()
+        dec_rep = offload_module(
+            dec_core,
+            fpga_device,
+            min_params=65536,
+            fuse_ffn=True,
+            only_fused_ffn=True,
+            max_ffn_blocks=1,
+            max_cma_mb=98.0,
+            module_filter=lambda p, _m: p.endswith("layers.7"),
+            fpga_max_batch=fpga_max_batch,
+        )
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        fpga_report = {
+            "enabled": True,
+            "profile": profile_name,
+            "ocr_rec_cpu": ocr_rec_cpu,
+            "fpga_max_batch": fpga_max_batch,
+            "reading_order_linears": 0,
+            "reading_order_fused_ffn": 0,
+            "unimernet_decoder_linears": dec_rep.offloaded_linear,
+            "unimernet_fused_ffn": dec_rep.fused_ffn_pairs,
+            "offloaded_linears": dec_rep.offloaded_linear,
+            "params_offloaded_m": round(dec_rep.params_offloaded / 1e6, 2),
+            "cma_used_mb": round(dec_rep.cma_used_mb, 2),
+            "skipped_cma_budget": dec_rep.skipped_cma_budget,
+            "layers": dec_rep.layer_names,
+        }
+    return hybrid_model, fpga_report
+
+
+def _run_ocr_stage(hybrid_model, np_images, vlm_model_list, mfd_res_boxes, ocr_enable: bool, batch_ratio: int):
+    """Run S4 OCR det (+ optional rec) using only layout-derived formula bboxes (decoupled from S3!)."""
+    ocr_res_list = ocr_det(
+        hybrid_model,
+        np_images,
+        vlm_model_list,
+        mfd_res_boxes,
+        ocr_enable,
+        batch_ratio=batch_ratio,
+    )
+    if ocr_enable:
+        need_ocr_list = []
+        img_crop_list = []
+        for page_ocr_res_list in ocr_res_list:
+            for ocr_res in page_ocr_res_list:
+                if "np_img" in ocr_res:
+                    need_ocr_list.append((page_ocr_res_list, ocr_res))
+                    img_crop_list.append(ocr_res.pop("np_img"))
+        if img_crop_list:
+            ocr_result_list = hybrid_model.ocr_model.ocr(img_crop_list, det=False, tqdm_enable=False)[0]
+            items_to_remove = []
+            for idx, (page_ocr_res_list, need_ocr_res) in enumerate(need_ocr_list):
+                ocr_text, ocr_score = ocr_result_list[idx]
+                need_ocr_res["text"] = ocr_text
+                need_ocr_res["score"] = float(f"{ocr_score:.3f}")
+                if ocr_score < OcrConfidence.min_confidence:
+                    items_to_remove.append((page_ocr_res_list, need_ocr_res))
+            for page_ocr_res_list, need_ocr_res in items_to_remove:
+                if need_ocr_res in page_ocr_res_list:
+                    page_ocr_res_list.remove(need_ocr_res)
+    return ocr_res_list
+
+
+def _run_sidecars_split(
+    hybrid_model,
+    images_pil_list,
+    vlm_model_list,
+    inline_formula_enable: bool,
+    ocr_enable: bool,
+    batch_ratio: int,
+    parallel_s3_s4: bool,
+    sidecar_pool: ThreadPoolExecutor | None,
+    timing: ChunkTiming,
+    cuda_stream: torch.cuda.Stream | None = None,
+):
+    """Run S2 -> (S3 || S4 when parallel_s3_s4=True) and merge sidecar items."""
+    np_images = [np.asarray(pil_img).copy() for pil_img in images_pil_list]
+
+    def _enter_ctx():
+        if cuda_stream is not None:
+            return torch.cuda.stream(cuda_stream)
+        return _NullCtx()
+
+    # S2: Mask image/table/display_formula + PP-DocLayoutV2 inline formula bbox detection
+    t_s2 = time.perf_counter()
+    if inline_formula_enable:
+        np_images = mask_image_regions(np_images, vlm_model_list)
+        with torch.inference_mode(), _enter_ctx():
+            images_layout_res = hybrid_model.layout_model.batch_predict(
+                np_images,
+                batch_size=min(8, max(1, batch_ratio * LAYOUT_BASE_BATCH_SIZE)),
+            )
+            if cuda_stream is not None:
+                cuda_stream.synchronize()
+        images_mfd_res = _build_inline_formula_inputs(images_layout_res)
+    else:
+        images_mfd_res = [[] for _ in range(len(images_pil_list))]
+
+    # Extract pure bbox coordinates for OCR det (breaks the fake S3 -> S4 dependency!)
+    mfd_res_boxes = []
+    for page_items in images_mfd_res:
+        page_boxes = []
+        for item in page_items:
+            bbox = _formula_item_to_pixel_bbox(item)
+            if bbox is not None:
+                page_boxes.append({"bbox": bbox})
+        mfd_res_boxes.append(page_boxes)
+    timing.s2_layout_ms = (time.perf_counter() - t_s2) * 1000.0
+
+    def _do_s3():
+        t0 = time.perf_counter()
+        if inline_formula_enable:
+            with torch.inference_mode(), _enter_ctx():
+                res = hybrid_model.mfr_model.batch_predict(
+                    images_mfd_res,
+                    np_images,
+                    batch_size=max(4, batch_ratio * MFR_BASE_BATCH_SIZE),
+                    interline_enable=True,
+                )
+                if cuda_stream is not None:
+                    cuda_stream.synchronize()
+        else:
+            res = [[] for _ in range(len(images_pil_list))]
+        timing.s3_mfr_ms = (time.perf_counter() - t0) * 1000.0
+        return res
+
+    def _do_s4():
+        t0 = time.perf_counter()
+        with torch.inference_mode(), _enter_ctx():
+            res = _run_ocr_stage(hybrid_model, np_images, vlm_model_list, mfd_res_boxes, ocr_enable, batch_ratio)
+            if cuda_stream is not None:
+                cuda_stream.synchronize()
+        timing.s4_ocr_ms = (time.perf_counter() - t0) * 1000.0
+        return res
+
+    if parallel_s3_s4 and sidecar_pool is not None:
+        fut_s3 = sidecar_pool.submit(_do_s3)
+        fut_s4 = sidecar_pool.submit(_do_s4)
+        inline_formula_list = fut_s3.result()
+        ocr_res_list = fut_s4.result()
+    else:
+        inline_formula_list = _do_s3()
+        ocr_res_list = _do_s4()
+
+    _normalize_bbox(inline_formula_list, ocr_res_list, images_pil_list)
+    return _merge_page_sidecar_items(vlm_model_list, inline_formula_list, ocr_res_list)
+
+
+class _NullCtx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _plan_doc_specs(pdf_paths: list[Path], out_root: Path, chunk_size: int) -> list[dict]:
+    specs = []
+    for p in pdf_paths:
+        pdf_bytes = read_fn(str(p))
+        doc = open_pdfium_document(pdfium.PdfDocument, pdf_bytes)
+        try:
+            page_count = get_pdfium_document_page_count(doc)
+        finally:
+            close_pdfium_document(doc)
+        ocr_enable = ocr_classify(pdf_bytes, parse_method="auto")
+        vlm_ocr_enable = _should_enable_vlm_ocr(ocr_enable, "ch", True)
+        chunks = [
+            (start, min(page_count - 1, start + chunk_size - 1))
+            for start in range(0, page_count, chunk_size)
+        ]
+        doc_dir = out_root / p.stem
+        img_dir = doc_dir / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        specs.append(
+            {
+                "path": p,
+                "stem": p.stem,
+                "bytes": pdf_bytes,
+                "pages": page_count,
+                "chunks": chunks,
+                "ocr_enable": ocr_enable,
+                "vlm_ocr_enable": vlm_ocr_enable,
+                "doc_dir": doc_dir,
+                "img_writer": FileBasedDataWriter(str(img_dir)),
+                "middle_json": init_middle_json(ocr_enable, vlm_ocr_enable),
+            }
+        )
+    return specs
+
+
+def run_baseline(pdf_paths: list[Path], out_root: Path, chunk_size: int = 12) -> PipelineRunReport:
+    """Production-matched serial chunk baseline (all models on RTX 4060, cache=0.35, batch_ratio=2)."""
+    _configure_tf32()
+    os.environ["MINERU_HYBRID_BATCH_RATIO"] = "2"
+    os.environ["MINERU_LMDEPLOY_CACHE_MAX_ENTRY_COUNT"] = "0.35"
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    vram_mon = VramMonitor(0.25)
+    vram_mon.start()
+    t_total0 = time.perf_counter()
+
+    predictor = ModelSingleton().get_model(
+        "lmdeploy-engine", model_path=None, server_url=None, cache_max_entry_count=0.35
+    )
+    hybrid_model = HybridModelSingleton().get_model(lang="ch", formula_enable=True)
+    init_s = time.perf_counter() - t_total0
+
+    specs = _plan_doc_specs(pdf_paths, out_root, chunk_size)
+    total_pages = sum(s["pages"] for s in specs)
+    chunk_timings: list[ChunkTiming] = []
+    doc_summaries: list[DocSummary] = []
+    t_exec0 = time.perf_counter()
+
+    for spec in specs:
+        pdf_doc = open_pdfium_document(pdfium.PdfDocument, spec["bytes"])
+        try:
+            for ci, (ws, we) in enumerate(spec["chunks"]):
+                ct = ChunkTiming(doc=spec["stem"], chunk_idx=ci, pages=we - ws + 1)
+                ts0 = time.perf_counter()
+                images_list = load_images_from_pdf_doc(
+                    pdf_doc, start_page_id=ws, end_page_id=we,
+                    image_type=ImageType.PIL, pdf_bytes=spec["bytes"],
+                )
+                ct.s0_ms = (time.perf_counter() - ts0) * 1000.0
+                try:
+                    pils = [d["img_pil"] for d in images_list]
+                    ct.t_s1_start = time.perf_counter() - t_exec0
+                    with predictor_execution_guard(predictor):
+                        if spec["vlm_ocr_enable"]:
+                            vlm_out = predictor.batch_two_step_extract(images=pils)
+                        else:
+                            vlm_out = predictor.batch_two_step_extract(images=pils, not_extract_list=not_extract_list)
+                    ct.t_s1_end = time.perf_counter() - t_exec0
+                    ct.s1_vlm_ms = (ct.t_s1_end - ct.t_s1_start) * 1000.0
+
+                    if not spec["vlm_ocr_enable"]:
+                        merged = _run_sidecars_split(
+                            hybrid_model, pils, vlm_out, True, spec["ocr_enable"],
+                            batch_ratio=2, parallel_s3_s4=False, sidecar_pool=None, timing=ct,
+                        )
+                    else:
+                        merged = vlm_out
+
+                    ts5 = time.perf_counter()
+                    append_page_model_list_to_middle_json(
+                        spec["middle_json"], merged, images_list, pdf_doc, spec["img_writer"],
+                        page_start_index=ws, _ocr_enable=spec["ocr_enable"],
+                        _vlm_ocr_enable=spec["vlm_ocr_enable"], progress_bar=None,
+                    )
+                    ct.s5_middle_ms = (time.perf_counter() - ts5) * 1000.0
+                    chunk_timings.append(ct)
+                finally:
+                    _close_images(images_list)
+
+            finalize_middle_json(
+                spec["middle_json"]["pdf_info"], hybrid_model, spec["ocr_enable"], spec["vlm_ocr_enable"]
+            )
+            doc_summaries.append(_render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"]))
+        finally:
+            close_pdfium_document(pdf_doc)
+
+    exec_s = time.perf_counter() - t_exec0
+    total_wall_s = time.perf_counter() - t_total0
+    peak_mb = vram_mon.stop()
+    clean_memory(get_device())
+
+    vlm_busy_s = sum(c.s1_vlm_ms for c in chunk_timings) / 1000.0
+    duty_pct = (vlm_busy_s / exec_s * 100.0) if exec_s > 0 else 0.0
+    return PipelineRunReport(
+        mode="baseline_serial_gpu",
+        chunk_size=chunk_size,
+        total_pages=total_pages,
+        total_wall_s=round(total_wall_s, 3),
+        init_s=round(init_s, 3),
+        exec_s=round(exec_s, 3),
+        sec_per_page_total=round(total_wall_s / max(total_pages, 1), 3),
+        sec_per_page_exec=round(exec_s / max(total_pages, 1), 3),
+        peak_vram_mb=peak_mb,
+        vlm_busy_s=round(vlm_busy_s, 3),
+        vlm_duty_pct=round(duty_pct, 1),
+        vlm_cache_ratio=0.35,
+        sidecar_device="cuda",
+        fpga_stats={"enabled": False},
+        chunks=[asdict(c) for c in chunk_timings],
+        docs=[asdict(d) for d in doc_summaries],
+    )
+
+
+def run_cpm_fpga(
+    pdf_paths: list[Path],
+    out_root: Path,
+    chunk_size: int = 12,
+    fpga_host: str = "192.168.2.99",
+    fpga_port: int = 5001,
+    vlm_cache_ratio: float | None = None,
+    offload_profile: str = "slack",
+    johnson_schedule: bool = True,
+) -> PipelineRunReport:
+    """CPM 3-tier heterogeneous pipeline supporting 'slack', 'gpulock', and 'max_vram' profiles."""
+    if offload_profile not in ("slack", "gpulock", "max_vram"):
+        raise ValueError(f"Unsupported offload_profile={offload_profile!r}")
+    is_gpulock = offload_profile == "gpulock"
+    is_cuda_sidecar = offload_profile in ("slack", "gpulock")
+    if vlm_cache_ratio is None:
+        vlm_cache_ratio = 0.35 if is_cuda_sidecar else 0.50
+
+    _configure_tf32()
+    os.environ["MINERU_HYBRID_BATCH_RATIO"] = "1"
+    os.environ["MINERU_LMDEPLOY_CACHE_MAX_ENTRY_COUNT"] = str(vlm_cache_ratio)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    vram_mon = VramMonitor(0.25)
+    vram_mon.start()
+    t_total0 = time.perf_counter()
+
+    from src.fpga_torch import FpgaDevice
+
+    fpga_dev = FpgaDevice(fpga_host, fpga_port, rx_fp16=False)
+    fpga_dev.ping()
+
+    if is_cuda_sidecar:
+        hybrid_model, fpga_offload_rep = _init_slack_hybrid_models(
+            lang="ch",
+            inline_formula_enable=True,
+            fpga_device=fpga_dev,
+            fpga_max_batch=(4 if is_gpulock else None),
+            profile_name=offload_profile,
+        )
+        predictor = ModelSingleton().get_model(
+            "lmdeploy-engine", model_path=None, server_url=None, cache_max_entry_count=vlm_cache_ratio
+        )
+    else:
+        hybrid_model, fpga_offload_rep = _init_cpu_hybrid_models(
+            lang="ch", inline_formula_enable=True, fpga_device=fpga_dev
+        )
+        predictor = ModelSingleton().get_model(
+            "lmdeploy-engine", model_path=None, server_url=None, cache_max_entry_count=vlm_cache_ratio
+        )
+    init_s = time.perf_counter() - t_total0
+
+    specs = _plan_doc_specs(pdf_paths, out_root, chunk_size)
+    use_johnson = bool(johnson_schedule and len(specs) > 1)
+    if use_johnson:
+        # Johnson two-machine flow-shop + LPT: run sidecar-heavy jobs first, VLM-only drain jobs last.
+        specs.sort(key=lambda s: (1 if s["vlm_ocr_enable"] else 0, -s["pages"]))
+    total_pages = sum(s["pages"] for s in specs)
+    q0: queue.Queue = queue.Queue(maxsize=2)
+    q1: queue.Queue = queue.Queue(maxsize=3)
+    worker_errors: list[BaseException] = []
+    timings_map: dict[tuple[int, int], ChunkTiming] = {}
+    timings_lock = threading.Lock()
+    doc_summaries: list[DocSummary] = []
+
+    t_exec0 = time.perf_counter()
+
+    def _s0_prefetch_worker():
+        try:
+            for di, spec in enumerate(specs):
+                pdf_doc_s0 = open_pdfium_document(pdfium.PdfDocument, spec["bytes"])
+                try:
+                    for ci, (ws, we) in enumerate(spec["chunks"]):
+                        ts0 = time.perf_counter()
+                        imgs = load_images_from_pdf_doc(
+                            pdf_doc_s0, start_page_id=ws, end_page_id=we,
+                            image_type=ImageType.PIL, pdf_bytes=spec["bytes"],
+                        )
+                        s0_ms = (time.perf_counter() - ts0) * 1000.0
+                        q0.put((di, ci, ws, we, imgs, s0_ms))
+                finally:
+                    close_pdfium_document(pdf_doc_s0)
+        except BaseException as exc:
+            worker_errors.append(exc)
+        finally:
+            q0.put(None)
+
+    gpu_lock = threading.Lock() if is_gpulock else _NullCtx()
+
+    def _sidecar_worker():
+        s5_docs: dict[int, object] = {}
+        sidecar_stream = torch.cuda.Stream() if (is_cuda_sidecar and torch.cuda.is_available()) else None
+        try:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="s3_s4") as pool:
+                while True:
+                    item = q1.get()
+                    if item is None:
+                        break
+                    di, ci, ws, we, imgs, vlm_out = item
+                    spec = specs[di]
+                    with timings_lock:
+                        ct = timings_map[(di, ci)]
+                    try:
+                        pils = [d["img_pil"] for d in imgs]
+                        if not spec["vlm_ocr_enable"]:
+                            with gpu_lock:
+                                merged = _run_sidecars_split(
+                                    hybrid_model, pils, vlm_out, True, spec["ocr_enable"],
+                                    batch_ratio=1, parallel_s3_s4=True, sidecar_pool=pool,
+                                    timing=ct, cuda_stream=sidecar_stream,
+                                )
+                        else:
+                            merged = vlm_out
+
+                        if di not in s5_docs:
+                            s5_docs[di] = open_pdfium_document(pdfium.PdfDocument, spec["bytes"])
+                        ts5 = time.perf_counter()
+                        append_page_model_list_to_middle_json(
+                            spec["middle_json"], merged, imgs, s5_docs[di], spec["img_writer"],
+                            page_start_index=ws, _ocr_enable=spec["ocr_enable"],
+                            _vlm_ocr_enable=spec["vlm_ocr_enable"], progress_bar=None,
+                        )
+                        ct.s5_middle_ms = (time.perf_counter() - ts5) * 1000.0
+                    finally:
+                        _close_images(imgs)
+
+                    # Finalize & render pure Markdown immediately when this document's last chunk completes!
+                    if ci + 1 == len(spec["chunks"]):
+                        close_pdfium_document(s5_docs.pop(di))
+                        with gpu_lock, torch.inference_mode(), (
+                            torch.cuda.stream(sidecar_stream) if sidecar_stream is not None else _NullCtx()
+                        ):
+                            finalize_middle_json(
+                                spec["middle_json"]["pdf_info"], hybrid_model,
+                                spec["ocr_enable"], spec["vlm_ocr_enable"],
+                            )
+                            if sidecar_stream is not None:
+                                sidecar_stream.synchronize()
+                        doc_summaries.append(
+                            _render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"])
+                        )
+        except BaseException as exc:
+            worker_errors.append(exc)
+        finally:
+            for d in s5_docs.values():
+                try:
+                    close_pdfium_document(d)
+                except Exception:
+                    pass
+
+    t_s0 = threading.Thread(target=_s0_prefetch_worker, daemon=True, name="s0_prefetch")
+    t_sc = threading.Thread(target=_sidecar_worker, daemon=True, name="sidecar_s2_s6")
+    t_s0.start()
+    t_sc.start()
+
+    # Main thread: dedicated GPU TurboMind VLM loop with ZERO wait for sidecars!
+    while True:
+        item = q0.get()
+        if item is None:
+            break
+        di, ci, ws, we, imgs, s0_ms = item
+        spec = specs[di]
+        ct = ChunkTiming(doc=spec["stem"], chunk_idx=ci, pages=we - ws + 1, s0_ms=s0_ms)
+        with timings_lock:
+            timings_map[(di, ci)] = ct
+        pils = [d["img_pil"] for d in imgs]
+        ct.t_s1_start = time.perf_counter() - t_exec0
+        with gpu_lock, predictor_execution_guard(predictor):
+            if spec["vlm_ocr_enable"]:
+                vlm_out = predictor.batch_two_step_extract(images=pils)
+            else:
+                vlm_out = predictor.batch_two_step_extract(images=pils, not_extract_list=not_extract_list)
+        ct.t_s1_end = time.perf_counter() - t_exec0
+        ct.s1_vlm_ms = (ct.t_s1_end - ct.t_s1_start) * 1000.0
+        q1.put((di, ci, ws, we, imgs, vlm_out))
+
+    q1.put(None)
+    t_s0.join()
+    t_sc.join()
+
+    if worker_errors:
+        fpga_dev.close()
+        vram_mon.stop()
+        raise worker_errors[0]
+
+    exec_s = time.perf_counter() - t_exec0
+    total_wall_s = time.perf_counter() - t_total0
+    peak_mb = vram_mon.stop()
+    clean_memory(get_device())
+
+    tel = fpga_dev.telemetry
+    ffn_fpga_calls = 0
+    ffn_host_calls = 0
+    if is_cuda_sidecar:
+        from src.fpga_torch import FusedFFN
+        for mod in hybrid_model.mfr_model.model.decoder.model.decoder.modules():
+            if isinstance(mod, FusedFFN):
+                ffn_fpga_calls += mod.fpga_calls
+                ffn_host_calls += mod.host_calls
+    fpga_stats = {
+        **fpga_offload_rep,
+        "johnson_schedule": use_johnson,
+        "gpu_lock": is_gpulock,
+        "ffn_fpga_calls": ffn_fpga_calls,
+        "ffn_host_calls": ffn_host_calls,
+        "total_ops": tel.total_ops,
+        "total_graph_ops": tel.total_graph_ops,
+        "total_batch_items": tel.total_batch_items,
+        "total_board_ms": round(tel.total_board_us / 1000.0, 2),
+        "total_wall_ms": round(tel.total_wall_ms, 2),
+        "eff_weight_bw_gbps": round(tel.eff_weight_bw_gbps, 3),
+        "eff_reuse_bw_gbps": round(tel.eff_reuse_bw_gbps, 3),
+        "total_tx_mb": round(tel.total_bytes_tx / (1024 ** 2), 3),
+        "total_rx_mb": round(tel.total_bytes_rx / (1024 ** 2), 3),
+    }
+    fpga_dev.close()
+
+    ordered_chunks = [timings_map[k] for k in sorted(timings_map)]
+    doc_summaries.sort(key=lambda d: d.doc)
+    vlm_busy_s = sum(c.s1_vlm_ms for c in ordered_chunks) / 1000.0
+    duty_pct = (vlm_busy_s / exec_s * 100.0) if exec_s > 0 else 0.0
+    mode_name = (
+        "cpm_gpulock_roofline_fpga" if is_gpulock
+        else ("cpm_slack_fpga" if is_cuda_sidecar else "cpm_3tier_fpga_torch")
+    )
+    return PipelineRunReport(
+        mode=mode_name,
+        chunk_size=chunk_size,
+        total_pages=total_pages,
+        total_wall_s=round(total_wall_s, 3),
+        init_s=round(init_s, 3),
+        exec_s=round(exec_s, 3),
+        sec_per_page_total=round(total_wall_s / max(total_pages, 1), 3),
+        sec_per_page_exec=round(exec_s / max(total_pages, 1), 3),
+        peak_vram_mb=peak_mb,
+        vlm_busy_s=round(vlm_busy_s, 3),
+        vlm_duty_pct=round(duty_pct, 1),
+        vlm_cache_ratio=vlm_cache_ratio,
+        sidecar_device="gpulock_cuda+pynq1_v3" if is_gpulock else ("cuda_stream+pynq1_v3" if is_cuda_sidecar else "cpu+pynq1_v3"),
+        fpga_stats=fpga_stats,
+        chunks=[asdict(c) for c in ordered_chunks],
+        docs=[asdict(d) for d in doc_summaries],
+    )

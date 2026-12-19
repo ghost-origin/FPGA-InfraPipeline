@@ -1,0 +1,115 @@
+{
+  "mode": "cpm_slack_fpga",
+  "chunk_size": 12,
+  "total_pages": 39,
+  "total_wall_s": 92.935,
+  "init_s": 7.016,
+  "exec_s": 85.491,
+  "sec_per_page_total": 2.383,
+  "sec_per_page_exec": 2.192,
+  "peak_vram_mb": 6997.6,
+  "vlm_busy_s": 84.999,
+  "vlm_duty_pct": 99.4,
+  "vlm_cache_ratio": 0.35,
+  "sidecar_device": "cuda_stream+cpu_ocrrec+pynq1_v3",
+  "fpga_stats": {
+    "enabled": true,
+    "profile": "slack",
+    "ocr_rec_cpu": true,
+    "reading_order_linears": 0,
+    "reading_order_fused_ffn": 0,
+    "unimernet_decoder_linears": 2,
+    "unimernet_fused_ffn": 1,
+    "offloaded_linears": 2,
+    "params_offloaded_m": 4.72,
+    "cma_used_mb": 5.06,
+    "skipped_cma_budget": 0,
+    "layers": [
+      "layers.7:FusedFFN(768->3072->768,gelu)"
+    ],
+    "johnson_schedule": true,
+    "total_ops": 396,
+    "total_graph_ops": 198,
+    "total_batch_items": 3387,
+    "total_board_ms": 5693.32,
+    "total_wall_ms": 6109.09,
+    "eff_weight_bw_gbps": 0.893,
+    "eff_reuse_bw_gbps": 3.158,
+    "total_tx_mb": 2.801,
+    "total_rx_mb": 9.926
+  },
+  "chunks": [
+    {
+      "doc": "02_hamiltonian_nn_16p",
+      "chunk_idx": 0,
+      "pages": 12,
+      "s0_ms": 271.02780000132043,
+      "s1_vlm_ms": 15457.658499999525,
+      "s2_layout_ms": 6333.646999999473,
+      "s3_mfr_ms": 21844.69049999825,
+      "s4_ocr_ms": 12803.559599997243,
+      "s5_middle_ms": 1278.808699997171,
+      "t_s1_start": 0.27224779999960447,
+      "t_s1_end": 15.72990629999913
+    },
+    {
+      "doc": "02_hamiltonian_nn_16p",
+      "chunk_idx": 1,
+      "pages": 4,
+      "s0_ms": 209.85720000317087,
+      "s1_vlm_ms": 7412.646800003131,
+      "s2_layout_ms": 655.816300000879,
+      "s3_mfr_ms": 1144.0022999995563,
+      "s4_ocr_ms": 688.9895999993314,
+      "s5_middle_ms": 266.6345000034198,
+      "t_s1_start": 15.729934499999217,
+      "t_s1_end": 23.142581300002348
+    },
+    {
+      "doc": "01_control_stability_23p",
+      "chunk_idx": 0,
+      "pages": 12,
+      "s0_ms": 452.2065000019211,
+      "s1_vlm_ms": 32164.865400001872,
+      "s2_layout_ms": 0.0,
+      "s3_mfr_ms": 0.0,
+      "s4_ocr_ms": 0.0,
+      "s5_middle_ms": 333.1453999999212,
+      "t_s1_start": 23.142648400000326,
+      "t_s1_end": 55.3075138000022
+    },
+    {
+      "doc": "01_control_stability_23p",
+      "chunk_idx": 1,
+      "pages": 11,
+      "s0_ms": 410.5459999991581,
+      "s1_vlm_ms": 29964.072200000373,
+      "s2_layout_ms": 0.0,
+      "s3_mfr_ms": 0.0,
+      "s4_ocr_ms": 0.0,
+      "s5_middle_ms": 201.01079999949434,
+      "t_s1_start": 55.307542400001694,
+      "t_s1_end": 85.27161460000207
+    }
+  ],
+  "docs": [
+    {
+      "doc": "01_control_stability_23p",
+      "pages": 23,
+      "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_core\\01_control_stability_23p\\01_control_stability_23p.md",
+      "md_chars": 12210,
+      "inline_formulas": 139,
+      "display_formulas": 15,
+      "s6_render_ms": 12.7
+    },
+    {
+      "doc": "02_hamiltonian_nn_16p",
+      "pages": 16,
+      "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_core\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+      "md_chars": 47961,
+      "inline_formulas": 56,
+      "display_formulas": 7,
+      "s6_render_ms": 50.7
+    }
+  ]
+}
