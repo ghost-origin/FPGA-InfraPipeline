@@ -43,7 +43,7 @@ def _expect_exc(exc_type: type[BaseException], fn, label: str) -> None:
 
 def test_imports_and_lifecycle() -> None:
     print("=== [1] STANDALONE IMPORT, EXPORTS & CONTEXT MANAGER ===")
-    assert fpga_torch.__version__ == "0.5.0"
+    assert fpga_torch.__version__ == "0.6.0"
     assert fpga_nn.FpgaLinear is FpgaLinear
     assert fpga_nn.Q8Linear is Q8Linear
     assert FpgaLinear is Q8Linear

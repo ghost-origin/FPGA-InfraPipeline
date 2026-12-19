@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import threading
+import types
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -10,7 +12,7 @@ import torch
 import torch.nn as nn
 
 from .client import FpgaDevice, validate_precision
-from .nn import FpgaLinear, FusedFFN, FusedMLP
+from .nn import CompactSubgraph, FpgaGRU, FpgaLinear, FusedFFN, FusedMLP
 from .quant import pad_dim, q8_row_words, w4_row_words
 
 
@@ -19,6 +21,9 @@ class OffloadReport:
     offloaded_linear: int = 0
     fused_ffn_pairs: int = 0
     fused_mlp_blocks: int = 0
+    compact_subgraphs: int = 0
+    transformer_ffn_blocks: int = 0
+    gru_layers: int = 0
     skipped_too_small: int = 0
     skipped_too_wide: int = 0
     skipped_cma_budget: int = 0
@@ -111,6 +116,11 @@ def offload_module(
     fpga_max_batch: int | None = None,
     precision: str = "q8",
     keep_originals: bool = False,
+    use_compact: bool = False,
+    offload_transformer_ffn: bool = False,
+    offload_gru: bool = False,
+    fpga_max_rows: int | None = None,
+    tx_fp16: bool = False,
 ) -> OffloadReport:
     """Walk a PyTorch module and offload eligible Linear / FFN / MLP blocks to PYNQ-Z2.
 
@@ -131,7 +141,36 @@ def offload_module(
     def _recurse(mod: nn.Module, prefix: str) -> None:
         nonlocal used_bytes, ffn_added
 
-        # 1. Detect standard Sequential pure Linear/Act MLP blocks (RL Policy/Critic!)
+        # 1a. Compact Sequential block (Linear + LayerNorm + Act + Dropout)
+        if isinstance(mod, nn.Sequential) and use_compact and _can_add_ffn():
+            children = list(mod.children())
+            allowed = (nn.Linear, nn.LayerNorm, nn.SiLU, nn.GELU, nn.ReLU, nn.Dropout, nn.Identity)
+            lins = [c for c in children if isinstance(c, nn.Linear)]
+            if (
+                children
+                and lins
+                and all(isinstance(c, allowed) for c in children)
+                and all(l.in_features <= 4096 and l.out_features <= 4096 for l in lins)
+                and (module_filter is None or module_filter(prefix, mod))
+            ):
+                n_params = sum(p.numel() for p in mod.parameters())
+                if n_params >= min_params:
+                    fb = copy.deepcopy(mod).eval() if fpga_max_rows is not None else None
+                    sg = CompactSubgraph.from_sequential(
+                        mod, device=device, tx_fp16=tx_fp16,
+                        fpga_max_rows=fpga_max_rows, host_fallback=fb,
+                    )
+                    report.compact_subgraphs += 1
+                    report.offloaded_linear += len(lins)
+                    report.params_offloaded += n_params
+                    report.layer_names.append(f"{prefix}:CompactSubgraph({len(lins)}L)")
+                    if keep_originals:
+                        mod._fpga_restore_info = {"kind": "sequential", "children": list(mod._modules.items())}
+                    mod._modules.clear()
+                    mod.add_module("compact_subgraph", sg)
+                    return
+
+        # 1b. Detect standard Sequential pure Linear/Act MLP blocks (RL Policy/Critic!)
         if isinstance(mod, nn.Sequential) and fuse_ffn and _can_add_ffn() and len(mod) >= 3:
             children = list(mod.children())
             lins = [c for c in children if isinstance(c, nn.Linear)]
@@ -239,11 +278,48 @@ def offload_module(
                         report.layer_names.append(f"{prefix}:BertFusedFFN({fc1.in_features}->{fc1.out_features}->{fc2.out_features},{act_name})")
                         del fc1, fc2
 
-        # 3. Recurse over named children and replace eligible standalone nn.Linear
+        # 2c. Detect nn.TransformerEncoderLayer (offload ONLY FFN+LN, keep self-attn FP32)
+        if (
+            offload_transformer_ffn
+            and isinstance(mod, nn.TransformerEncoderLayer)
+            and not mod.training
+            and (module_filter is None or module_filter(prefix, mod))
+        ):
+            act_fn = mod.activation
+            act_name = getattr(act_fn, "__name__", type(act_fn).__name__).lower()
+            if act_name in ("silu", "gelu", "relu"):
+                sg = _build_tx_ffn_subgraph(mod, device, act_name, fpga_max_rows, tx_fp16)
+                if keep_originals:
+                    mod._fpga_restore_info = {"kind": "transformer_ffn", "forward": mod.__dict__.get("forward")}
+                mod._fpga_tx_ffn = sg
+                mod.forward = types.MethodType(_make_tx_ffn_fwd(sg, bool(mod.norm_first)), mod)
+                report.transformer_ffn_blocks += 1
+                report.offloaded_linear += 2
+                report.params_offloaded += mod.linear1.weight.numel() + mod.linear2.weight.numel()
+                report.layer_names.append(f"{prefix}:TransformerFFN({act_name})")
+                return
+
+        # 3. Recurse over named children and replace eligible standalone nn.Linear / nn.GRU
         for name, child in list(mod.named_children()):
             full_name = f"{prefix}.{name}" if prefix else name
-            if isinstance(child, (FpgaLinear, FusedFFN, FusedMLP)):
+            if isinstance(child, (FpgaLinear, FusedFFN, FusedMLP, CompactSubgraph, FpgaGRU)):
                 continue
+            if offload_gru and isinstance(child, nn.GRU) and not child.bidirectional:
+                if module_filter is None or module_filter(full_name, child):
+                    n_params = sum(p.numel() for p in child.parameters())
+                    if n_params >= min_params:
+                        f_gru = FpgaGRU.from_gru(child, device=device, fpga_max_rows=fpga_max_rows, tx_fp16=tx_fp16)
+                        if keep_originals:
+                            gmap = getattr(mod, "_fpga_restore_grus", None)
+                            if gmap is None:
+                                gmap = {}
+                                mod._fpga_restore_grus = gmap
+                            gmap[name] = child
+                        setattr(mod, name, f_gru)
+                        report.gru_layers += child.num_layers
+                        report.params_offloaded += n_params
+                        report.layer_names.append(f"{full_name}:FpgaGRU({child.input_size}->{child.hidden_size}x{child.num_layers})")
+                        continue
             if isinstance(child, nn.Linear):
                 if only_fused_ffn:
                     continue
@@ -302,7 +378,23 @@ def restore_module(module: nn.Module) -> int:
                 mod.intermediate = info["intermediate"]
                 mod.output.dense = info["out_dense"]
                 restored += 1
+            elif kind == "transformer_ffn":
+                orig_fwd = info["forward"]
+                if orig_fwd is None:
+                    mod.__dict__.pop("forward", None)
+                else:
+                    mod.forward = orig_fwd
+                if hasattr(mod, "_fpga_tx_ffn"):
+                    delattr(mod, "_fpga_tx_ffn")
+                restored += 1
             delattr(mod, "_fpga_restore_info")
+
+        orig_grus = getattr(mod, "_fpga_restore_grus", None)
+        if orig_grus:
+            for name, orig_gru in orig_grus.items():
+                setattr(mod, name, orig_gru)
+                restored += 1
+            delattr(mod, "_fpga_restore_grus")
 
         orig_map = getattr(mod, "_fpga_restore_linears", None)
         if orig_map:
@@ -311,3 +403,83 @@ def restore_module(module: nn.Module) -> int:
                 restored += 1
             delattr(mod, "_fpga_restore_linears")
     return restored
+
+
+def _build_tx_ffn_subgraph(
+    mod: nn.TransformerEncoderLayer,
+    device: FpgaDevice,
+    act_name: str,
+    fpga_max_rows: int | None,
+    tx_fp16: bool,
+) -> CompactSubgraph:
+    norm_first = bool(mod.norm_first)
+    fb = None
+    if fpga_max_rows is not None:
+        class _HostTxFFN(nn.Module):
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                if norm_first:
+                    return t + mod._ff_block(mod.norm2(t))
+                return mod.norm2(t + mod._ff_block(t))
+        fb = _HostTxFFN()
+    if norm_first:
+        return CompactSubgraph.from_pre_ln_ffn(
+            mod.norm2, mod.linear1, mod.linear2, device=device, act=act_name,
+            residual=True, tx_fp16=tx_fp16, fpga_max_rows=fpga_max_rows, host_fallback=fb,
+        )
+    return CompactSubgraph.from_post_ln_ffn(
+        mod.linear1, mod.linear2, mod.norm2, device=device, act=act_name,
+        residual=True, tx_fp16=tx_fp16, fpga_max_rows=fpga_max_rows, host_fallback=fb,
+    )
+
+
+def _make_tx_ffn_fwd(subgraph: CompactSubgraph, norm_first: bool):
+    def _fwd(
+        self,
+        src: torch.Tensor,
+        src_mask: torch.Tensor | None = None,
+        src_key_padding_mask: torch.Tensor | None = None,
+        is_causal: bool = False,
+    ) -> torch.Tensor:
+        if norm_first:
+            x = src + self._sa_block(self.norm1(src), src_mask, src_key_padding_mask, is_causal=is_causal)
+        else:
+            x = self.norm1(src + self._sa_block(src, src_mask, src_key_padding_mask, is_causal=is_causal))
+        return subgraph(x)
+    return _fwd
+
+
+_CCPN_ANCHOR_ALLOWLIST = frozenset({
+    "map_embed",
+    "belief_embed",
+    "map_self",
+    "belief_self",
+    "map_to_belief.ff",
+    "belief_to_map.ff",
+    "fusion_gate",
+})
+
+
+def offload_ccpn_anchor(
+    model: nn.Module,
+    device: FpgaDevice,
+    *,
+    fpga_max_rows: int | None = 1024,
+    keep_originals: bool = True,
+    tx_fp16: bool = False,
+) -> OffloadReport:
+    """Offload strictly the 7 frozen CCPN anchor subgraphs, leaving redline heads FP32."""
+    model.eval()
+    return offload_module(
+        model,
+        device=device,
+        min_params=0,
+        fuse_ffn=False,
+        only_fused_ffn=True,
+        use_compact=True,
+        offload_transformer_ffn=True,
+        offload_gru=False,
+        fpga_max_rows=fpga_max_rows,
+        tx_fp16=tx_fp16,
+        keep_originals=keep_originals,
+        module_filter=lambda name, _m: name in _CCPN_ANCHOR_ALLOWLIST,
+    )

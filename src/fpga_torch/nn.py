@@ -412,6 +412,8 @@ class CompactSubgraph(nn.Module):
         out_features: int,
         tx_fp16: bool = False,
         exec_mode: str = "auto",
+        fpga_max_rows: int | None = None,
+        host_fallback: nn.Module | None = None,
     ) -> None:
         super().__init__()
         resolve_exec_mode(exec_mode)
@@ -427,6 +429,10 @@ class CompactSubgraph(nn.Module):
         self.num_ops = len(ops)
         self.tx_fp16 = bool(tx_fp16)
         self.exec_mode = exec_mode
+        self.fpga_max_rows = fpga_max_rows
+        self._host_fallback = host_fallback
+        self.fpga_calls = 0
+        self.host_calls = 0
         self._ops = list(ops)
         self._graph_id = device.register_compact_graph(self._ops, self.in_features, self.out_features)
         self._pool_epoch = device.pool_epoch
@@ -439,6 +445,8 @@ class CompactSubgraph(nn.Module):
         residual: bool = False,
         tx_fp16: bool = False,
         exec_mode: str = "auto",
+        fpga_max_rows: int | None = None,
+        host_fallback: nn.Module | None = None,
     ) -> "CompactSubgraph":
         ops: list[list[int]] = []
         in_f: int | None = None
@@ -481,7 +489,11 @@ class CompactSubgraph(nn.Module):
                 raise FpgaShapeError(f"Residual requires in_features={in_f} == out_features={cur_f}")
             ops[0][3] |= CFLAG_SAVE_RESIDUAL
             ops[-1][3] |= CFLAG_ADD_SAVED_RESIDUAL
-        return cls(device, [tuple(o) for o in ops], in_f, cur_f, tx_fp16=tx_fp16, exec_mode=exec_mode)
+        return cls(
+            device, [tuple(o) for o in ops], in_f, cur_f,
+            tx_fp16=tx_fp16, exec_mode=exec_mode,
+            fpga_max_rows=fpga_max_rows, host_fallback=host_fallback,
+        )
 
     @classmethod
     def from_pre_ln_ffn(
@@ -494,6 +506,8 @@ class CompactSubgraph(nn.Module):
         residual: bool = True,
         tx_fp16: bool = False,
         exec_mode: str = "auto",
+        fpga_max_rows: int | None = None,
+        host_fallback: nn.Module | None = None,
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -509,7 +523,11 @@ class CompactSubgraph(nn.Module):
         f1 = CFLAG_APPLY_BIAS if fc1.bias is not None else 0
         f2 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)
         ops = [(COP_LAYERNORM, h_ln, ACT_LINEAR, f0), (COP_LINEAR, h1, act_mode, f1), (COP_LINEAR, h2, ACT_LINEAR, f2)]
-        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16, exec_mode=exec_mode)
+        return cls(
+            device, ops, in_f, out_f,
+            tx_fp16=tx_fp16, exec_mode=exec_mode,
+            fpga_max_rows=fpga_max_rows, host_fallback=host_fallback,
+        )
 
     @classmethod
     def from_post_ln_ffn(
@@ -522,6 +540,8 @@ class CompactSubgraph(nn.Module):
         residual: bool = True,
         tx_fp16: bool = False,
         exec_mode: str = "auto",
+        fpga_max_rows: int | None = None,
+        host_fallback: nn.Module | None = None,
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -537,7 +557,11 @@ class CompactSubgraph(nn.Module):
         f1 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)
         f2 = CFLAG_APPLY_BIAS if has_aff else 0
         ops = [(COP_LINEAR, h1, act_mode, f0), (COP_LINEAR, h2, ACT_LINEAR, f1), (COP_LAYERNORM, h_ln, ACT_LINEAR, f2)]
-        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16, exec_mode=exec_mode)
+        return cls(
+            device, ops, in_f, out_f,
+            tx_fp16=tx_fp16, exec_mode=exec_mode,
+            fpga_max_rows=fpga_max_rows, host_fallback=host_fallback,
+        )
 
     def extra_repr(self) -> str:
         return (
@@ -555,6 +579,14 @@ class CompactSubgraph(nn.Module):
             )
         orig_shape = x.shape
         x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
+        if (
+            self.fpga_max_rows is not None
+            and self._host_fallback is not None
+            and x_2d.shape[0] > self.fpga_max_rows
+        ):
+            self.host_calls += 1
+            return self._host_fallback(x)
+        self.fpga_calls += 1
         out_2d = self.fpga_device.exec_compact_graph(
             self._graph_id,
             x_2d,
@@ -571,3 +603,131 @@ class CompactSubgraph(nn.Module):
 
     def forward_async(self, x: torch.Tensor) -> FutureTensor:
         return self.fpga_device.submit_async(self.forward, x)
+
+
+class FpgaLayerNorm(nn.Module):
+    """Drop-in 1D LayerNorm (+ optional fused act) backed by v5 CompactSubgraph."""
+
+    def __init__(self, subgraph: CompactSubgraph, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.subgraph = subgraph
+        self.normalized_shape = (subgraph.in_features,)
+        self.eps = float(eps)
+
+    @classmethod
+    def from_layernorm(
+        cls,
+        ln: nn.LayerNorm,
+        device: FpgaDevice,
+        act: str | None = None,
+        fpga_max_rows: int | None = None,
+        tx_fp16: bool = False,
+        exec_mode: str = "auto",
+    ) -> "FpgaLayerNorm":
+        if len(ln.normalized_shape) != 1:
+            raise FpgaConfigError("FpgaLayerNorm only supports 1D normalized_shape")
+        act_mode = resolve_act_mode(act)
+        if act_mode == ACT_ARGMAX:
+            raise FpgaConfigError("FpgaLayerNorm does not support act='argmax'")
+        dim = int(ln.normalized_shape[0])
+        has_aff = ln.weight is not None and ln.bias is not None
+        hid = device.load_layernorm(
+            dim, float(ln.eps), ln.weight if has_aff else None, ln.bias if has_aff else None
+        )
+        ops = [(COP_LAYERNORM, hid, act_mode, CFLAG_APPLY_BIAS if has_aff else 0)]
+        sg = CompactSubgraph(
+            device, ops, dim, dim, tx_fp16=tx_fp16, exec_mode=exec_mode,
+            fpga_max_rows=fpga_max_rows, host_fallback=ln if fpga_max_rows is not None else None,
+        )
+        return cls(sg, eps=float(ln.eps))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.subgraph(x)
+
+
+class FpgaGRU(nn.Module):
+    """Multi-layer GRU offloading W_ih (+ optional W_hh) to v5 CompactSubgraph."""
+
+    def __init__(
+        self,
+        input_size: int,
+        hidden_size: int,
+        num_layers: int,
+        batch_first: bool,
+        ih_graphs: list[CompactSubgraph],
+        hh_layers: list[nn.Module],
+    ) -> None:
+        super().__init__()
+        self.input_size = int(input_size)
+        self.hidden_size = int(hidden_size)
+        self.num_layers = int(num_layers)
+        self.batch_first = bool(batch_first)
+        self.ih_graphs = nn.ModuleList(ih_graphs)
+        self.hh_layers = nn.ModuleList(hh_layers)
+
+    @classmethod
+    def from_gru(
+        cls,
+        gru: nn.GRU,
+        device: FpgaDevice,
+        fpga_max_rows: int | None = None,
+        offload_hh: bool = False,
+        tx_fp16: bool = False,
+        exec_mode: str = "auto",
+    ) -> "FpgaGRU":
+        if gru.bidirectional:
+            raise FpgaConfigError("FpgaGRU does not support bidirectional=True")
+        ih_graphs: list[CompactSubgraph] = []
+        hh_layers: list[nn.Module] = []
+        for lidx in range(gru.num_layers):
+            lin_ih = _copy_gru_proj(gru, "ih", lidx)
+            ih_graphs.append(
+                CompactSubgraph.from_sequential(
+                    nn.Sequential(lin_ih), device, tx_fp16=tx_fp16, exec_mode=exec_mode,
+                    fpga_max_rows=fpga_max_rows, host_fallback=lin_ih if fpga_max_rows is not None else None,
+                )
+            )
+            lin_hh = _copy_gru_proj(gru, "hh", lidx)
+            hh_layers.append(
+                CompactSubgraph.from_sequential(
+                    nn.Sequential(lin_hh), device, tx_fp16=tx_fp16, exec_mode=exec_mode,
+                    fpga_max_rows=fpga_max_rows, host_fallback=lin_hh if fpga_max_rows is not None else None,
+                ) if offload_hh else lin_hh
+            )
+        return cls(gru.input_size, gru.hidden_size, gru.num_layers, gru.batch_first, ih_graphs, hh_layers)
+
+    def forward(self, x: torch.Tensor, hx: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        seq = x.transpose(0, 1) if self.batch_first else x
+        t_len, bsz, _ = seq.shape
+        if hx is None:
+            hx = seq.new_zeros((self.num_layers, bsz, self.hidden_size))
+        h_out_list: list[torch.Tensor] = []
+        cur_seq = seq
+        for lidx in range(self.num_layers):
+            gi_all = self.ih_graphs[lidx](cur_seq).to(device=seq.device, dtype=seq.dtype)
+            hh_mod = self.hh_layers[lidx]
+            h = hx[lidx]
+            ys: list[torch.Tensor] = []
+            for t in range(t_len):
+                gi_r, gi_z, gi_n = gi_all[t].chunk(3, dim=-1)
+                gh_r, gh_z, gh_n = hh_mod(h).to(device=seq.device, dtype=seq.dtype).chunk(3, dim=-1)
+                r = torch.sigmoid(gi_r + gh_r)
+                z = torch.sigmoid(gi_z + gh_z)
+                n = torch.tanh(gi_n + r * gh_n)
+                h = (1.0 - z) * n + z * h
+                ys.append(h)
+            cur_seq = torch.stack(ys, dim=0)
+            h_out_list.append(h)
+        out = cur_seq.transpose(0, 1) if self.batch_first else cur_seq
+        return out, torch.stack(h_out_list, dim=0)
+
+
+def _copy_gru_proj(gru: nn.GRU, kind: str, lidx: int) -> nn.Linear:
+    w = getattr(gru, f"weight_{kind}_l{lidx}")
+    b = getattr(gru, f"bias_{kind}_l{lidx}", None)
+    lin = nn.Linear(int(w.shape[1]), int(w.shape[0]), bias=b is not None)
+    with torch.no_grad():
+        lin.weight.copy_(w.detach().cpu())
+        if b is not None:
+            lin.bias.copy_(b.detach().cpu())
+    return lin

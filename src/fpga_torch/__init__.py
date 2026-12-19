@@ -1,6 +1,6 @@
 """External PyTorch accelerator library targeting PYNQ-Z2 v5 Q8_0/W4A8 + compact subgraphs."""
 
-from . import nn
+from . import functional, nn
 from .autograd import FpgaLinearAutograd
 from .client import DeviceTelemetry, FpgaDevice, FutureTensor, PingInfo
 from .exceptions import (
@@ -13,8 +13,17 @@ from .exceptions import (
     FpgaProtocolError,
     FpgaShapeError,
 )
-from .nn import CompactSubgraph, FpgaLinear, FusedFFN, FusedMLP, Q8Linear, sync_model_weights
-from .offload import OffloadReport, offload_module, restore_module
+from .nn import (
+    CompactSubgraph,
+    FpgaGRU,
+    FpgaLayerNorm,
+    FpgaLinear,
+    FusedFFN,
+    FusedMLP,
+    Q8Linear,
+    sync_model_weights,
+)
+from .offload import OffloadReport, offload_ccpn_anchor, offload_module, restore_module
 from .quant import (
     pack_input_q8_batch,
     pack_weight_q8_4ch,
@@ -24,20 +33,25 @@ from .quant import (
     q8_row_words,
     w4_row_words,
 )
+from .rl import AsyncAnchorRunner
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
+    "functional",
     "nn",
+    "AsyncAnchorRunner",
     "CompactSubgraph",
     "DeviceTelemetry",
     "FpgaConfigError",
     "FpgaConnectionError",
     "FpgaDevice",
     "FpgaError",
+    "FpgaGRU",
     "FpgaHardwareError",
     "FpgaInvalidHandleError",
+    "FpgaLayerNorm",
     "FpgaLinear",
     "FpgaLinearAutograd",
     "FpgaOOMError",
@@ -49,6 +63,7 @@ __all__ = [
     "OffloadReport",
     "PingInfo",
     "Q8Linear",
+    "offload_ccpn_anchor",
     "offload_module",
     "pack_input_q8_batch",
     "pack_weight_q8_4ch",
