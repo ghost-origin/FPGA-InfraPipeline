@@ -97,7 +97,7 @@ class StressZeroTorchPool:
     def enforce_rss_guard(self) -> float:
         mib = self.total_python_rss_mib()
         if self.use_cache and mib >= SOFT_RSS_MIB:
-            target = max(2, self.max_models // 2)
+            target = 0 if mib >= 4250.0 else 1
             for c in self._conns:
                 c.send(("trim_cache", target))
             for c in self._conns:
@@ -289,8 +289,8 @@ def main() -> None:
     slot = UnifiedCCPNBeliefSlot(prior)
     configs = [
         ("baseline_12x1_nocache", 12, 1, False, 0),
+        ("mp_12x1_lru2", 12, 1, True, 2),
         ("mp_12x1_lru8", 12, 1, True, 8),
-        ("mp_12x1_lru16", 12, 1, True, 16),
         ("mp_6x2_lru16", 6, 2, True, 16),
     ]
     results: list[dict[str, Any]] = []
@@ -331,6 +331,7 @@ def main() -> None:
         "hard_rss_ceiling_mib": HARD_RSS_MIB,
         "soft_rss_trigger_mib": SOFT_RSS_MIB,
         "peer_v32_pilot_peak_rss_mib": peer_peak_rss,
+        "empirical_mjmodel_rss_mib_formula": "3187 + 31.3 * (num_procs * live_models_per_proc)",
         "main_process_affinity_bias_shape": list(sample_step_dict["affinity_bias"].shape),
         "flat_rollout_fp32": flat_rep,
         "configs": results,
