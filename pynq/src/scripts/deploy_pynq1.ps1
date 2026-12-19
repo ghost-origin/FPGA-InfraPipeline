@@ -18,6 +18,7 @@ $CppFiles = @(
     "tensor_protocol.hpp",
     "gemv_backend.hpp",
     "fpga_gemv_driver.hpp",
+    "compact_graph_engine.hpp",
     "llama_engine.hpp",
     "decode_server.cpp",
     "tensor_server.cpp",

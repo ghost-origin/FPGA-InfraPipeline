@@ -1,4 +1,4 @@
-"""External PyTorch accelerator library targeting PYNQ-Z2 v4 dual-precision Q8_0/W4A8 IP."""
+"""External PyTorch accelerator library targeting PYNQ-Z2 v5 Q8_0/W4A8 + compact subgraphs."""
 
 from . import nn
 from .autograd import FpgaLinearAutograd
@@ -13,22 +13,24 @@ from .exceptions import (
     FpgaProtocolError,
     FpgaShapeError,
 )
-from .nn import FpgaLinear, FusedFFN, FusedMLP, Q8Linear, sync_model_weights
+from .nn import CompactSubgraph, FpgaLinear, FusedFFN, FusedMLP, Q8Linear, sync_model_weights
 from .offload import OffloadReport, offload_module, restore_module
 from .quant import (
     pack_input_q8_batch,
     pack_weight_q8_4ch,
+    pack_weight_q8_g16,
     pack_weight_w4_4ch,
     pad_dim,
     q8_row_words,
     w4_row_words,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
     "nn",
+    "CompactSubgraph",
     "DeviceTelemetry",
     "FpgaConfigError",
     "FpgaConnectionError",
@@ -50,6 +52,7 @@ __all__ = [
     "offload_module",
     "pack_input_q8_batch",
     "pack_weight_q8_4ch",
+    "pack_weight_q8_g16",
     "pack_weight_w4_4ch",
     "pad_dim",
     "q8_row_words",

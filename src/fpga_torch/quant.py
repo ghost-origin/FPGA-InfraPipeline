@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 Q8_GROUP_SIZE = 32
+Q8_COMPACT_GROUP_SIZE = 16
 
 _TLS = threading.local()
 
@@ -172,3 +173,31 @@ def pack_input_q8_batch(x: torch.Tensor, pad_in: int) -> bytes:
     out_buf[:, :s_bytes_len] = s_tmp.view(np.uint8).reshape(batch, s_bytes_len)
     out_buf[:, s_bytes_len:] = q.reshape(batch, pad_in).view(np.uint8)
     return out_buf.tobytes()
+
+
+def pack_weight_q8_g16(weight: torch.Tensor) -> tuple[bytes, int, int]:
+    """Quantize [out_f, in_f] weight into 16-aligned Q8_0 compact bytes.
+
+    Payload layout matches CompactGraphEngine::load_weight:
+      scales_f32 [out_f, pad_in // 16] followed by q_int8 [out_f, pad_in] in [-127, 127].
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight matrix, got shape {tuple(weight.shape)}")
+    out_f, in_f = int(weight.shape[0]), int(weight.shape[1])
+    pad_in = pad_dim(in_f, Q8_COMPACT_GROUP_SIZE)
+    n_groups = pad_in // Q8_COMPACT_GROUP_SIZE
+
+    w_np = weight.detach().to(device="cpu", dtype=torch.float32).numpy()
+    if pad_in != in_f:
+        padded = np.zeros((out_f, pad_in), dtype=np.float32)
+        padded[:, :in_f] = w_np
+        w_np = padded
+
+    w_grp = w_np.reshape(out_f, n_groups, Q8_COMPACT_GROUP_SIZE)
+    max_abs = np.max(np.abs(w_grp), axis=2)
+    scales = np.where(max_abs > 0.0, max_abs / 127.0, 0.0).astype(np.float32)
+    inv_scales = np.where(scales > 0.0, 1.0 / np.where(scales > 0.0, scales, 1.0), 0.0).astype(np.float32)
+    q = np.clip(np.rint(w_grp * inv_scales[:, :, None]), -127.0, 127.0).astype(np.int8)
+    s_bytes = np.ascontiguousarray(scales, dtype=np.float32).tobytes()
+    q_bytes = np.ascontiguousarray(q.reshape(out_f, pad_in), dtype=np.int8).tobytes()
+    return s_bytes + q_bytes, pad_in, out_f

@@ -13,14 +13,27 @@ constexpr uint32_t TCMD_EXEC_LINEAR    = 4u;
 constexpr uint32_t TCMD_EXEC_GRAPH     = 5u;
 constexpr uint32_t TCMD_REGISTER_GRAPH = 6u;
 constexpr uint32_t TCMD_EXEC_REG_GRAPH = 7u;
+constexpr uint32_t TCMD_LOAD_COMPACT_W = 8u;
+constexpr uint32_t TCMD_LOAD_LAYERNORM = 9u;
+constexpr uint32_t TCMD_REGISTER_COMPACT_GRAPH = 10u;
+constexpr uint32_t TCMD_EXEC_COMPACT_GRAPH = 11u;
 
-// arg3 flags for TCMD_LOAD_WEIGHT
+// arg3 flags for TCMD_LOAD_WEIGHT / TCMD_LOAD_COMPACT_W / TCMD_LOAD_LAYERNORM
 constexpr uint32_t TFLAG_HAS_BIAS  = 0x1u;
 constexpr uint32_t TFLAG_WEIGHT_W4 = 0x2u;
 
-// arg3 flags for TCMD_EXEC_LINEAR / TCMD_EXEC_GRAPH / TCMD_EXEC_REG_GRAPH
+// arg3 flags for TCMD_EXEC_LINEAR / TCMD_EXEC_GRAPH / TCMD_EXEC_REG_GRAPH / TCMD_EXEC_COMPACT_GRAPH
 constexpr uint32_t TFLAG_APPLY_BIAS = 0x1u;
 constexpr uint32_t TFLAG_RX_FP16    = 0x2u;
+constexpr uint32_t TFLAG_TX_FP16    = 0x4u;
+
+// v5 compact subgraph op types and per-op flags
+constexpr uint32_t COP_LINEAR    = 1u;
+constexpr uint32_t COP_LAYERNORM = 2u;
+
+constexpr uint32_t CFLAG_APPLY_BIAS        = 0x1u;
+constexpr uint32_t CFLAG_SAVE_RESIDUAL     = 0x2u;
+constexpr uint32_t CFLAG_ADD_SAVED_RESIDUAL = 0x4u;
 
 constexpr uint32_t ACT_LINEAR = 0u; // PL direct
 constexpr uint32_t ACT_RELU   = 1u; // PL fused ReLU
@@ -73,6 +86,13 @@ struct GraphOpDesc {
     uint32_t act_mode;
     uint32_t apply_bias;
     uint32_t residual_add; // 0=none, 1=add initial graph input x
+};
+
+struct CompactOpDesc {
+    uint32_t op_type;   // COP_LINEAR or COP_LAYERNORM
+    uint32_t handle_id; // weight or layernorm handle
+    uint32_t act_mode;  // ACT_LINEAR / RELU / GELU / SILU
+    uint32_t flags;     // CFLAG_* bitmask
 };
 
 } // namespace fpga_tensor

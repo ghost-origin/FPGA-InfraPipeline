@@ -18,7 +18,13 @@ from .exceptions import (
     FpgaInvalidHandleError,
     raise_for_status,
 )
-from .quant import pack_input_q8_batch, pack_weight_q8_4ch, pack_weight_w4_4ch, q8_row_words
+from .quant import (
+    pack_input_q8_batch,
+    pack_weight_q8_4ch,
+    pack_weight_q8_g16,
+    pack_weight_w4_4ch,
+    q8_row_words,
+)
 
 TENSOR_MAGIC = 0x46504741
 
@@ -29,10 +35,21 @@ TCMD_EXEC_LINEAR = 4
 TCMD_EXEC_GRAPH = 5
 TCMD_REGISTER_GRAPH = 6
 TCMD_EXEC_REG_GRAPH = 7
+TCMD_LOAD_COMPACT_W = 8
+TCMD_LOAD_LAYERNORM = 9
+TCMD_REGISTER_COMPACT_GRAPH = 10
+TCMD_EXEC_COMPACT_GRAPH = 11
 
 TFLAG_HAS_BIAS = 0x1
 TFLAG_WEIGHT_W4 = 0x2
 TFLAG_RX_FP16 = 0x2
+TFLAG_TX_FP16 = 0x4
+
+COP_LINEAR = 1
+COP_LAYERNORM = 2
+CFLAG_APPLY_BIAS = 0x1
+CFLAG_SAVE_RESIDUAL = 0x2
+CFLAG_ADD_SAVED_RESIDUAL = 0x4
 
 ACT_LINEAR = 0
 ACT_RELU = 1
@@ -173,6 +190,12 @@ class FpgaDevice:
         self._hw_version: int = 0
         self._weight_meta: dict[int, tuple[int, int, int, int, int, str]] = {}
         self._graph_meta: dict[int, tuple[list[tuple[int, int, int, int]], int]] = {}
+        self._next_compact_w = 1
+        self._next_compact_ln = 1
+        self._next_compact_graph = 1
+        self._compact_w_meta: dict[int, tuple[int, int, int]] = {}
+        self._compact_ln_meta: dict[int, int] = {}
+        self._compact_graph_meta: dict[int, tuple[list[tuple[int, int, int, int]], int, int]] = {}
         self.telemetry = DeviceTelemetry()
 
     @property
@@ -268,6 +291,12 @@ class FpgaDevice:
             self._next_graph_id = 1
             self._weight_meta.clear()
             self._graph_meta.clear()
+            self._next_compact_w = 1
+            self._next_compact_ln = 1
+            self._next_compact_graph = 1
+            self._compact_w_meta.clear()
+            self._compact_ln_meta.clear()
+            self._compact_graph_meta.clear()
             self.telemetry.cma_used_mb = cma_used_kb / 1024.0
 
     def load_weight(
@@ -564,6 +593,177 @@ class FpgaDevice:
         if self._closed:
             raise FpgaConnectionError("FpgaDevice is closed")
         return FutureTensor(self._executor.submit(fn, *args, **kwargs))
+
+    def load_compact_weight(
+        self,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        handle_id: int | None = None,
+    ) -> tuple[int, int, int]:
+        """Upload 16-aligned Q8_0 compact linear weight (+ optional FP32 bias)."""
+        packed_w, _, out_f = pack_weight_q8_g16(weight)
+        in_f = int(weight.shape[1])
+        has_bias = bias is not None
+        flags = TFLAG_HAS_BIAS if has_bias else 0
+        bias_bytes = (
+            bias.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes()
+            if has_bias
+            else b""
+        )
+        with self._lock:
+            if handle_id is None:
+                handle_id = self._next_compact_w
+                self._next_compact_w += 1
+            sock = self._ensure_conn()
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_LOAD_COMPACT_W, handle_id, in_f, out_f, flags)
+            try:
+                sock.sendall(hdr)
+                sock.sendall(packed_w)
+                if has_bias:
+                    sock.sendall(bias_bytes)
+                status, _, _, _ = struct.unpack(
+                    _STATUS_RESP_FMT, _recv_exact(sock, _STATUS_RESP_SIZE)
+                )
+            except (OSError, ConnectionError) as exc:
+                self._drop_conn_locked()
+                raise FpgaConnectionError(f"FPGA load_compact_weight failed: {exc}") from exc
+            raise_for_status(status, f"FPGA load_compact_weight failed handle={handle_id}")
+            self._compact_w_meta[handle_id] = (in_f, out_f, len(packed_w))
+            return handle_id, in_f, out_f
+
+    def load_layernorm(
+        self,
+        dim: int,
+        eps: float = 1e-5,
+        weight: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        handle_id: int | None = None,
+    ) -> int:
+        """Upload LayerNorm parameters for fused v5 compact subgraph execution."""
+        has_bias = weight is not None and bias is not None
+        if (weight is None) != (bias is None):
+            raise FpgaConfigError("LayerNorm weight and bias must both be provided or both None")
+        eps_u32 = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
+        flags = TFLAG_HAS_BIAS if has_bias else 0
+        payload = b""
+        if has_bias:
+            w_np = weight.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+            b_np = bias.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+            payload = w_np.tobytes() + b_np.tobytes()
+        with self._lock:
+            if handle_id is None:
+                handle_id = self._next_compact_ln
+                self._next_compact_ln += 1
+            sock = self._ensure_conn()
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_LOAD_LAYERNORM, handle_id, int(dim), eps_u32, flags)
+            try:
+                sock.sendall(hdr)
+                if payload:
+                    sock.sendall(payload)
+                status, _, _, _ = struct.unpack(
+                    _STATUS_RESP_FMT, _recv_exact(sock, _STATUS_RESP_SIZE)
+                )
+            except (OSError, ConnectionError) as exc:
+                self._drop_conn_locked()
+                raise FpgaConnectionError(f"FPGA load_layernorm failed: {exc}") from exc
+            raise_for_status(status, f"FPGA load_layernorm failed handle={handle_id}")
+            self._compact_ln_meta[handle_id] = int(dim)
+            return handle_id
+
+    def register_compact_graph(
+        self,
+        ops: list[tuple[int, int, int, int]],
+        in_f: int,
+        out_f: int,
+    ) -> int:
+        """Register a v5 16-aligned compact subgraph with fused LayerNorm/SiLU/Residual."""
+        if not ops:
+            raise FpgaConfigError("register_compact_graph requires at least one op")
+        op_bytes = b"".join(struct.pack(_GRAPH_OP_FMT, *op) for op in ops)
+        with self._lock:
+            gid = self._next_compact_graph
+            self._next_compact_graph += 1
+            sock = self._ensure_conn()
+            hdr = struct.pack(
+                _REQ_FMT,
+                TENSOR_MAGIC,
+                TCMD_REGISTER_COMPACT_GRAPH,
+                gid,
+                len(ops),
+                int(in_f),
+                int(out_f),
+            )
+            try:
+                sock.sendall(hdr)
+                sock.sendall(op_bytes)
+                status, _, _, _ = struct.unpack(
+                    _STATUS_RESP_FMT, _recv_exact(sock, _STATUS_RESP_SIZE)
+                )
+            except (OSError, ConnectionError) as exc:
+                self._drop_conn_locked()
+                raise FpgaConnectionError(f"FPGA register_compact_graph failed: {exc}") from exc
+            raise_for_status(status, f"FPGA register_compact_graph failed gid={gid}")
+            self._compact_graph_meta[gid] = (list(ops), int(in_f), int(out_f))
+            return gid
+
+    def exec_compact_graph(
+        self, graph_id: int, x_2d: torch.Tensor, expected_epoch: int | None = None, tx_fp16: bool = False
+    ) -> torch.Tensor:
+        """Execute a registered v5 compact subgraph in ONE TCP round-trip."""
+        batch_size = int(x_2d.shape[0])
+        if expected_epoch is not None and expected_epoch != self._pool_epoch:
+            raise FpgaInvalidHandleError(f"Stale compact graph_id={graph_id}")
+        meta = self._compact_graph_meta.get(graph_id)
+        if meta is None:
+            raise FpgaInvalidHandleError(f"Unknown compact graph_id={graph_id}")
+        ops, _, out_f = meta
+        if batch_size == 0:
+            return torch.empty((0, out_f), dtype=torch.float32)
+
+        x_payload = (
+            x_2d.detach()
+            .to(device="cpu", dtype=torch.float16 if tx_fp16 else torch.float32)
+            .contiguous()
+            .numpy()
+            .tobytes()
+        )
+        flags = (TFLAG_RX_FP16 if self.rx_fp16 else 0) | (TFLAG_TX_FP16 if tx_fp16 else 0)
+        t0 = time.perf_counter()
+        with self._lock:
+            if expected_epoch is not None and expected_epoch != self._pool_epoch:
+                raise FpgaInvalidHandleError(f"Stale compact graph_id={graph_id}")
+            if graph_id not in self._compact_graph_meta:
+                raise FpgaInvalidHandleError(f"Unknown compact graph_id={graph_id}")
+            sock = self._ensure_conn()
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_EXEC_COMPACT_GRAPH, graph_id, batch_size, 0, flags)
+            try:
+                sock.sendall(hdr)
+                sock.sendall(x_payload)
+                status, elapsed_us, out_bytes, _ = struct.unpack(
+                    _EXEC_RESP_FMT, _recv_exact(sock, _EXEC_RESP_SIZE)
+                )
+                raise_for_status(status, f"FPGA exec_compact_graph gid={graph_id}")
+                raw_out = _recv_exact(sock, out_bytes)
+            except (OSError, ConnectionError) as exc:
+                self._drop_conn_locked()
+                raise FpgaConnectionError(f"exec_compact_graph failed: {exc}") from exc
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            for op in ops:
+                wm = self._compact_w_meta.get(op[1]) if op[0] == COP_LINEAR else None
+                if wm is not None:
+                    self.telemetry.total_weight_bytes_read += wm[2]
+                    self.telemetry.total_eff_weight_bytes += wm[2] * batch_size
+                    self.telemetry.total_q8_equiv_weight_bytes += wm[2] * batch_size
+            self.telemetry.total_ops += len(ops)
+            self.telemetry.total_graph_ops += 1
+            self.telemetry.total_batch_items += batch_size
+            self.telemetry.total_board_us += elapsed_us
+            self.telemetry.total_wall_ms += wall_ms
+            self.telemetry.total_bytes_tx += 24 + len(x_payload)
+            self.telemetry.total_bytes_rx += 16 + out_bytes
+        out_dtype = np.float16 if self.rx_fp16 else np.float32
+        out_np = np.frombuffer(raw_out, dtype=out_dtype).reshape(batch_size, out_f)
+        return torch.from_numpy(out_np.astype(np.float32, copy=True) if self.rx_fp16 else out_np.copy())
 
     def cma_free_mb(self) -> float:
         info = self.ping()

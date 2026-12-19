@@ -1,76 +1,76 @@
 {
   "hw_ping": {
-    "hw_version": 4,
+    "hw_version": 5,
     "max_batch": 4,
-    "weight_count": 119,
+    "weight_count": 9,
     "cma_total_mb": 100.0,
-    "cma_used_mb": 92.0390625
+    "cma_used_mb": 0.263671875
   },
   "gemm_scaling_768x3072": [
     {
       "batch": 1,
-      "board_ms": 1.422,
-      "wall_ms": 2.3,
-      "eff_bw_gbps": 1.866,
+      "board_ms": 1.43,
+      "wall_ms": 2.359,
+      "eff_bw_gbps": 1.856,
       "cos_sim": 0.999978,
       "max_err": 0.01266
     },
     {
       "batch": 2,
-      "board_ms": 1.518,
-      "wall_ms": 2.465,
-      "eff_bw_gbps": 3.498,
+      "board_ms": 1.522,
+      "wall_ms": 2.514,
+      "eff_bw_gbps": 3.488,
       "cos_sim": 0.999978,
       "max_err": 0.01407
     },
     {
       "batch": 4,
-      "board_ms": 1.682,
-      "wall_ms": 2.931,
-      "eff_bw_gbps": 6.312,
+      "board_ms": 1.68,
+      "wall_ms": 2.868,
+      "eff_bw_gbps": 6.32,
       "cos_sim": 0.999978,
       "max_err": 0.01612
     },
     {
       "batch": 8,
       "board_ms": 3.241,
-      "wall_ms": 5.139,
+      "wall_ms": 5.338,
       "eff_bw_gbps": 6.551,
       "cos_sim": 0.999979,
       "max_err": 0.01482
     },
     {
       "batch": 16,
-      "board_ms": 6.411,
-      "wall_ms": 9.979,
-      "eff_bw_gbps": 6.624,
+      "board_ms": 6.427,
+      "wall_ms": 10.261,
+      "eff_bw_gbps": 6.608,
       "cos_sim": 0.999979,
       "max_err": 0.01744
     }
   ],
   "rl_fused_mlp": {
-    "sep_ms": 2.87,
-    "fused_ms": 1.358,
-    "speedup": 2.11,
+    "sep_ms": 2.808,
+    "fused_ms": 1.365,
+    "speedup": 2.06,
     "cos_sim": 0.999948
   },
   "fused_ffn_b4": {
-    "sep_ms": 5.739,
-    "fused_ms": 4.124,
-    "speedup": 1.39,
+    "sep_ms": 5.641,
+    "fused_ms": 4.099,
+    "speedup": 1.38,
     "cos_sim": 0.999943
   },
   "fused_ffn_w4a8": {
     "b4": {
-      "board_ms": 1.796,
-      "wall_ms": 2.747,
-      "equiv_q8_reuse_bw_gbps": 11.824,
+      "board_ms": 1.797,
+      "wall_ms": 2.85,
+      "equiv_q8_reuse_bw_gbps": 11.815,
       "cos_sim": 0.995557
     },
     "b16": {
-      "board_ms": 6.979,
-      "wall_ms": 8.432,
-      "equiv_q8_reuse_bw_gbps": 12.17,
+      "board_ms": 6.983,
+      "wall_ms": 8.859,
+      "equiv_q8_reuse_bw_gbps": 12.163,
       "cos_sim": 0.995448
     }
   },

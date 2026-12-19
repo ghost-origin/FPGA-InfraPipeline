@@ -11,7 +11,7 @@ ifeq ($(findstring arm,$(UNAME_M)),arm)
 endif
 
 TARGETS := decode_server tensor_server
-HDRS := protocol.hpp tensor_protocol.hpp gemv_backend.hpp llama_engine.hpp fpga_gemv_driver.hpp
+HDRS := protocol.hpp tensor_protocol.hpp gemv_backend.hpp llama_engine.hpp fpga_gemv_driver.hpp compact_graph_engine.hpp
 
 all: $(TARGETS)
 

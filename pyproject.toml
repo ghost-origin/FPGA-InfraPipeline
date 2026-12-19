@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fpga-torch"
-version = "0.4.0"
-description = "External PyTorch accelerator library targeting PYNQ-Z2 v4 dual-precision Q8_0/W4A8 GEMM IP"
+version = "0.5.0"
+description = "External PyTorch accelerator library targeting PYNQ-Z2 v5 Q8_0/W4A8 + compact subgraphs"
 requires-python = ">=3.9"
 dependencies = [
     "numpy",

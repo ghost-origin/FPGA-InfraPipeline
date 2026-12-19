@@ -1,0 +1,121 @@
+{
+  "hw_ping": {
+    "hw_version": 5,
+    "max_batch": 4,
+    "weight_count": 0,
+    "cma_total_mb": 100.0,
+    "cma_used_mb": 0.0
+  },
+  "subgraphs": {
+    "map_embed": {
+      "(256, 21)": {
+        "board_ms": 4.622,
+        "first_wall_ms": 6.775,
+        "wall_ms": 5.558,
+        "cos_sim": 0.99996,
+        "max_err": 0.01304
+      },
+      "(16, 16, 12, 21)": {
+        "board_ms": 52.349,
+        "first_wall_ms": 66.935,
+        "wall_ms": 63.032,
+        "cos_sim": 0.999963,
+        "max_err": 0.01494
+      }
+    },
+    "belief_embed": {
+      "(256, 17)": {
+        "board_ms": 3.97,
+        "first_wall_ms": 5.455,
+        "wall_ms": 5.327,
+        "cos_sim": 0.999964,
+        "max_err": 0.01572
+      },
+      "(16, 16, 8, 17)": {
+        "board_ms": 32.561,
+        "first_wall_ms": 41.378,
+        "wall_ms": 40.608,
+        "cos_sim": 0.999965,
+        "max_err": 0.01349
+      }
+    },
+    "pre_ln_ffn": {
+      "(256, 48)": {
+        "board_ms": 7.772,
+        "first_wall_ms": 10.201,
+        "wall_ms": 9.752,
+        "cos_sim": 0.999999,
+        "max_err": 0.00738
+      },
+      "(2048, 48)": {
+        "board_ms": 68.723,
+        "first_wall_ms": 83.108,
+        "wall_ms": 76.588,
+        "cos_sim": 0.999999,
+        "max_err": 0.00765
+      }
+    },
+    "post_ln_ffn": {
+      "(256, 48)": {
+        "board_ms": 7.715,
+        "first_wall_ms": 9.818,
+        "wall_ms": 9.652,
+        "cos_sim": 0.999999,
+        "max_err": 0.00738
+      },
+      "(2048, 48)": {
+        "board_ms": 63.875,
+        "first_wall_ms": 78.807,
+        "wall_ms": 76.606,
+        "cos_sim": 0.999999,
+        "max_err": 0.00754
+      }
+    },
+    "fusion_gate": {
+      "(256, 144)": {
+        "board_ms": 11.841,
+        "first_wall_ms": 15.626,
+        "wall_ms": 15.488,
+        "cos_sim": 0.999963,
+        "max_err": 0.0078
+      },
+      "(1, 144)": {
+        "board_ms": 0.155,
+        "first_wall_ms": 0.81,
+        "wall_ms": 0.685,
+        "cos_sim": 0.999967,
+        "max_err": 0.00323
+      }
+    }
+  },
+  "rpc_cmp": {
+    "sep_ms": 19.834,
+    "compact_ms": 30.941,
+    "speedup": 0.64
+  },
+  "tx_fp16": {
+    "pre_ln_ffn": {
+      "fp32_ms": 76.711,
+      "fp16_ms": 75.035,
+      "cos_fp16": 1.0
+    },
+    "map_embed": {
+      "fp32_ms": 63.193,
+      "fp16_ms": 61.094,
+      "cos_fp16": 0.999962
+    }
+  },
+  "async_overlap": {
+    "host_ms": 3.104,
+    "serial_ms": 50.588,
+    "overlap_ms": 46.3,
+    "saved_ms": 4.288,
+    "saved_pct": 8.48,
+    "max_diff": 0.0
+  },
+  "concurrency_8t": {
+    "min_cos_map": 0.999959,
+    "min_cos_pre_ln": 0.999998,
+    "ops": 64
+  }
+}

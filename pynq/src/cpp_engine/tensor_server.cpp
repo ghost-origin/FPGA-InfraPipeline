@@ -20,6 +20,7 @@
 #include <arm_neon.h>
 #endif
 
+#include "compact_graph_engine.hpp"
 #include "fpga_gemv_driver.hpp"
 #include "gemv_backend.hpp"
 #include "tensor_protocol.hpp"
@@ -352,7 +353,10 @@ static void handle_client(int cfd) {
     std::vector<int8_t> q_tmp;
     std::vector<float> s_tmp;
     std::vector<GraphOpDesc> ops_buf;
+    std::vector<CompactOpDesc> cops_buf;
+    std::vector<float> x_f32_tmp;
     std::unordered_map<uint32_t, RegisteredGraph> graph_reg_;
+    CompactGraphEngine compact_eng;
 
     while (g_running) {
         TensorReqHeader hdr{};
@@ -367,7 +371,7 @@ static void handle_client(int cfd) {
         if (hdr.cmd == TCMD_PING) {
             PingResp resp{
                 STATUS_OK,
-                4u,
+                5u,
                 4u,
                 static_cast<uint32_t>(drv.handle_count()),
                 static_cast<uint32_t>(drv.cma_total_bytes() / 1024),
@@ -381,6 +385,7 @@ static void handle_client(int cfd) {
             auto t0 = Clock::now();
             drv.reset_pool();
             graph_reg_.clear();
+            compact_eng.clear();
             StatusResp resp{
                 STATUS_OK,
                 static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
@@ -570,6 +575,112 @@ static void handle_client(int cfd) {
             if (!send_exec_output(cfd, t0, rx_fp16, out_buf, fp16_buf)) return;
             continue;
         }
+
+        if (hdr.cmd == TCMD_LOAD_COMPACT_W) {
+            auto t0 = Clock::now();
+            uint32_t handle_id = hdr.arg0;
+            int in_f = static_cast<int>(hdr.arg1);
+            int out_f = static_cast<int>(hdr.arg2);
+            bool has_bias = (hdr.arg3 & TFLAG_HAS_BIAS) != 0;
+            if (handle_id == 0 || in_f <= 0 || out_f <= 0 || in_f > 4096 || out_f > 4096) {
+                StatusResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            const int pad_in = ((in_f + 15) / 16) * 16;
+            const size_t n_groups = static_cast<size_t>(pad_in >> 4);
+            const size_t s_bytes = static_cast<size_t>(out_f) * n_groups * sizeof(float);
+            const size_t q_bytes = static_cast<size_t>(out_f) * static_cast<size_t>(pad_in);
+            const size_t b_bytes = has_bias ? static_cast<size_t>(out_f) * sizeof(float) : 0;
+            rx_buf.resize(s_bytes + q_bytes + b_bytes);
+            if (!recv_exact(cfd, rx_buf.data(), rx_buf.size())) return;
+            compact_eng.load_weight(handle_id, in_f, out_f, has_bias, rx_buf.data());
+            StatusResp resp{STATUS_OK, static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
+                            static_cast<uint32_t>(compact_eng.weight_count()), us_since(t0)};
+            if (!send_exact(cfd, &resp, sizeof(resp))) return;
+            continue;
+        }
+
+        if (hdr.cmd == TCMD_LOAD_LAYERNORM) {
+            auto t0 = Clock::now();
+            uint32_t handle_id = hdr.arg0;
+            int dim = static_cast<int>(hdr.arg1);
+            float eps = 1e-5f;
+            std::memcpy(&eps, &hdr.arg2, sizeof(float));
+            bool has_bias = (hdr.arg3 & TFLAG_HAS_BIAS) != 0;
+            if (handle_id == 0 || dim <= 0 || dim > 4096) {
+                StatusResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            const size_t p_bytes = has_bias ? static_cast<size_t>(dim) * 2u * sizeof(float) : 0;
+            if (p_bytes > 0) {
+                rx_buf.resize(p_bytes);
+                if (!recv_exact(cfd, rx_buf.data(), p_bytes)) return;
+            }
+            const float* p = (p_bytes > 0) ? reinterpret_cast<const float*>(rx_buf.data()) : nullptr;
+            compact_eng.load_layernorm(handle_id, dim, eps, has_bias, p);
+            StatusResp resp{STATUS_OK, static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
+                            static_cast<uint32_t>(compact_eng.weight_count()), us_since(t0)};
+            if (!send_exact(cfd, &resp, sizeof(resp))) return;
+            continue;
+        }
+
+        if (hdr.cmd == TCMD_REGISTER_COMPACT_GRAPH) {
+            auto t0 = Clock::now();
+            uint32_t gid = hdr.arg0, num_ops = hdr.arg1;
+            int in_f = static_cast<int>(hdr.arg2), out_f = static_cast<int>(hdr.arg3);
+            if (gid == 0 || num_ops == 0 || num_ops > 128 || in_f <= 0 || out_f <= 0) {
+                StatusResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            cops_buf.resize(num_ops);
+            if (!recv_exact(cfd, cops_buf.data(), static_cast<size_t>(num_ops) * sizeof(CompactOpDesc))) return;
+            uint32_t st = compact_eng.register_graph(gid, in_f, out_f, cops_buf);
+            StatusResp resp{st, static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
+                            static_cast<uint32_t>(compact_eng.graph_count()), us_since(t0)};
+            if (!send_exact(cfd, &resp, sizeof(resp))) return;
+            continue;
+        }
+
+        if (hdr.cmd == TCMD_EXEC_COMPACT_GRAPH) {
+            uint32_t gid = hdr.arg0;
+            int batch_size = static_cast<int>(hdr.arg1);
+            bool rx_fp16 = (hdr.arg3 & TFLAG_RX_FP16) != 0;
+            bool tx_fp16 = (hdr.arg3 & TFLAG_TX_FP16) != 0;
+            const CompactGraph* cg = compact_eng.get_graph(gid);
+            if (!cg || batch_size <= 0) {
+                ExecResp resp{STATUS_ERR_BAD_HANDLE, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            const size_t n_in = static_cast<size_t>(batch_size) * cg->in_f;
+            const size_t rx_bytes = n_in * (tx_fp16 ? sizeof(uint16_t) : sizeof(float));
+            rx_buf.resize(rx_bytes);
+            if (!recv_exact(cfd, rx_buf.data(), rx_bytes)) return;
+            auto t0 = Clock::now();
+            const float* x_ptr = nullptr;
+            if (tx_fp16) {
+                x_f32_tmp.resize(n_in);
+                const uint16_t* hptr = reinterpret_cast<const uint16_t*>(rx_buf.data());
+                for (size_t i = 0; i < n_in; ++i) x_f32_tmp[i] = f16_to_f32(hptr[i]);
+                x_ptr = x_f32_tmp.data();
+            } else {
+                x_ptr = reinterpret_cast<const float*>(rx_buf.data());
+            }
+            out_buf.resize(static_cast<size_t>(batch_size) * cg->out_f * sizeof(float));
+            uint32_t st = compact_eng.exec_graph(
+                gid, x_ptr, batch_size, reinterpret_cast<float*>(out_buf.data())
+            );
+            if (st != STATUS_OK) {
+                ExecResp resp{st, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            if (!send_exec_output(cfd, t0, rx_fp16, out_buf, fp16_buf)) return;
+            continue;
+        }
 #endif
         StatusResp resp{STATUS_ERR_BAD_CMD, 0, 0, 0};
         send_exact(cfd, &resp, sizeof(resp));
@@ -621,7 +732,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_listen_fd = sfd;
-    std::printf("[LISTEN] PYNQ-Z2 Tensor Server v4 listening on 0.0.0.0:%d (arena=%zu MB)\n", port, cma_mb);
+    std::printf("[LISTEN] PYNQ-Z2 Tensor Server v5 listening on 0.0.0.0:%d (arena=%zu MB)\n", port, cma_mb);
     std::fflush(stdout);
 
     while (g_running) {

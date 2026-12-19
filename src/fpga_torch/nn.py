@@ -8,7 +8,15 @@ import torch.nn as nn
 from .autograd import FpgaLinearAutograd
 from .client import (
     ACT_ARGMAX,
+    ACT_GELU,
     ACT_LINEAR,
+    ACT_RELU,
+    ACT_SILU,
+    CFLAG_ADD_SAVED_RESIDUAL,
+    CFLAG_APPLY_BIAS,
+    CFLAG_SAVE_RESIDUAL,
+    COP_LAYERNORM,
+    COP_LINEAR,
     FpgaDevice,
     FutureTensor,
     resolve_act_mode,
@@ -389,3 +397,165 @@ def sync_model_weights(module: nn.Module) -> int:
             mod.sync_weights()
             count += 1
     return count
+
+
+
+class CompactSubgraph(nn.Module):
+    """Resident 16-aligned Q8_0 subgraph with fused LayerNorm, SiLU/GELU/ReLU, and residual."""
+
+    def __init__(
+        self,
+        device: FpgaDevice,
+        ops: list[tuple[int, int, int, int]],
+        in_features: int,
+        out_features: int,
+        tx_fp16: bool = False,
+    ) -> None:
+        super().__init__()
+        if device.hw_version == 0:
+            device.ping()
+        if device.hw_version < 5:
+            raise FpgaConfigError(
+                f"CompactSubgraph requires tensor_server v5+, got hw_version={device.hw_version}"
+            )
+        self.fpga_device = device
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.num_ops = len(ops)
+        self.tx_fp16 = bool(tx_fp16)
+        self._ops = list(ops)
+        self._graph_id = device.register_compact_graph(self._ops, self.in_features, self.out_features)
+        self._pool_epoch = device.pool_epoch
+
+    @classmethod
+    def from_sequential(
+        cls,
+        seq: nn.Sequential,
+        device: FpgaDevice,
+        residual: bool = False,
+        tx_fp16: bool = False,
+    ) -> "CompactSubgraph":
+        ops: list[list[int]] = []
+        in_f: int | None = None
+        cur_f: int | None = None
+        for mod in seq.children():
+            if isinstance(mod, (nn.Dropout, nn.Identity)):
+                continue
+            if isinstance(mod, nn.Linear):
+                hid, inf, outf = device.load_compact_weight(mod.weight, mod.bias)
+                if in_f is None:
+                    in_f = inf
+                cur_f = outf
+                fl = CFLAG_APPLY_BIAS if mod.bias is not None else 0
+                ops.append([COP_LINEAR, hid, ACT_LINEAR, fl])
+            elif isinstance(mod, nn.LayerNorm):
+                dim = int(mod.normalized_shape[0])
+                if len(mod.normalized_shape) != 1:
+                    raise FpgaConfigError("CompactSubgraph only supports 1D LayerNorm")
+                has_aff = mod.weight is not None and mod.bias is not None
+                hid = device.load_layernorm(
+                    dim, float(mod.eps), mod.weight if has_aff else None, mod.bias if has_aff else None
+                )
+                if in_f is None:
+                    in_f = dim
+                cur_f = dim
+                ops.append([COP_LAYERNORM, hid, ACT_LINEAR, CFLAG_APPLY_BIAS if has_aff else 0])
+            elif isinstance(mod, (nn.SiLU, nn.GELU, nn.ReLU)):
+                if not ops or ops[-1][2] != ACT_LINEAR:
+                    raise FpgaConfigError(f"Cannot fuse {type(mod).__name__} without preceding op")
+                ops[-1][2] = (
+                    ACT_SILU if isinstance(mod, nn.SiLU)
+                    else (ACT_GELU if isinstance(mod, nn.GELU) else ACT_RELU)
+                )
+            else:
+                raise FpgaConfigError(f"Unsupported layer in CompactSubgraph: {type(mod).__name__}")
+        if not ops or in_f is None or cur_f is None:
+            raise FpgaConfigError("CompactSubgraph.from_sequential requires at least one layer")
+        if residual:
+            if in_f != cur_f:
+                raise FpgaShapeError(f"Residual requires in_features={in_f} == out_features={cur_f}")
+            ops[0][3] |= CFLAG_SAVE_RESIDUAL
+            ops[-1][3] |= CFLAG_ADD_SAVED_RESIDUAL
+        return cls(device, [tuple(o) for o in ops], in_f, cur_f, tx_fp16=tx_fp16)
+
+    @classmethod
+    def from_pre_ln_ffn(
+        cls,
+        ln: nn.LayerNorm,
+        fc1: nn.Linear,
+        fc2: nn.Linear,
+        device: FpgaDevice,
+        act: str = "silu",
+        residual: bool = True,
+        tx_fp16: bool = False,
+    ) -> "CompactSubgraph":
+        act_mode = resolve_act_mode(act)
+        if act_mode == ACT_ARGMAX:
+            raise FpgaConfigError("CompactSubgraph does not support act='argmax'")
+        if residual and fc1.in_features != fc2.out_features:
+            raise FpgaShapeError("Pre-LN FFN residual requires fc1.in_features == fc2.out_features")
+        dim = int(ln.normalized_shape[0])
+        has_aff = ln.weight is not None and ln.bias is not None
+        h_ln = device.load_layernorm(dim, float(ln.eps), ln.weight if has_aff else None, ln.bias if has_aff else None)
+        h1, in_f, _ = device.load_compact_weight(fc1.weight, fc1.bias)
+        h2, _, out_f = device.load_compact_weight(fc2.weight, fc2.bias)
+        f0 = (CFLAG_APPLY_BIAS if has_aff else 0) | (CFLAG_SAVE_RESIDUAL if residual else 0)
+        f1 = CFLAG_APPLY_BIAS if fc1.bias is not None else 0
+        f2 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)
+        ops = [(COP_LAYERNORM, h_ln, ACT_LINEAR, f0), (COP_LINEAR, h1, act_mode, f1), (COP_LINEAR, h2, ACT_LINEAR, f2)]
+        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16)
+
+    @classmethod
+    def from_post_ln_ffn(
+        cls,
+        fc1: nn.Linear,
+        fc2: nn.Linear,
+        ln: nn.LayerNorm,
+        device: FpgaDevice,
+        act: str = "silu",
+        residual: bool = True,
+        tx_fp16: bool = False,
+    ) -> "CompactSubgraph":
+        act_mode = resolve_act_mode(act)
+        if act_mode == ACT_ARGMAX:
+            raise FpgaConfigError("CompactSubgraph does not support act='argmax'")
+        if residual and fc1.in_features != fc2.out_features:
+            raise FpgaShapeError("Post-LN FFN residual requires fc1.in_features == fc2.out_features")
+        dim = int(ln.normalized_shape[0])
+        has_aff = ln.weight is not None and ln.bias is not None
+        h1, in_f, _ = device.load_compact_weight(fc1.weight, fc1.bias)
+        h2, _, out_f = device.load_compact_weight(fc2.weight, fc2.bias)
+        h_ln = device.load_layernorm(dim, float(ln.eps), ln.weight if has_aff else None, ln.bias if has_aff else None)
+        f0 = (CFLAG_APPLY_BIAS if fc1.bias is not None else 0) | (CFLAG_SAVE_RESIDUAL if residual else 0)
+        f1 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)
+        f2 = CFLAG_APPLY_BIAS if has_aff else 0
+        ops = [(COP_LINEAR, h1, act_mode, f0), (COP_LINEAR, h2, ACT_LINEAR, f1), (COP_LAYERNORM, h_ln, ACT_LINEAR, f2)]
+        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"num_ops={self.num_ops}, tx_fp16={self.tx_fp16}, graph_id={self._graph_id}"
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise FpgaShapeError(f"Expected last dim {self.in_features}, got shape {tuple(x.shape)}")
+        if self._pool_epoch != self.fpga_device.pool_epoch:
+            raise FpgaInvalidHandleError(
+                f"CompactSubgraph graph_id={self._graph_id} invalidated by reset_pool()"
+            )
+        orig_shape = x.shape
+        x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
+        out_2d = self.fpga_device.exec_compact_graph(
+            self._graph_id, x_2d, expected_epoch=self._pool_epoch, tx_fp16=self.tx_fp16
+        )
+        out = out_2d.to(device=x.device, dtype=x.dtype)
+        if len(orig_shape) == 1:
+            return out.squeeze(0)
+        if len(orig_shape) > 2:
+            return out.reshape(*orig_shape[:-1], self.out_features)
+        return out
+
+    def forward_async(self, x: torch.Tensor) -> FutureTensor:
+        return self.fpga_device.submit_async(self.forward, x)
