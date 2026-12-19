@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import torch
 import torch.nn as nn
 
@@ -23,7 +25,13 @@ from .client import (
     resolve_exec_mode,
     validate_precision,
 )
-from .exceptions import FpgaConfigError, FpgaInvalidHandleError, FpgaShapeError
+from .exceptions import (
+    FpgaConfigError,
+    FpgaConnectionError,
+    FpgaError,
+    FpgaInvalidHandleError,
+    FpgaShapeError,
+)
 
 
 class FpgaLinear(nn.Module):
@@ -414,6 +422,7 @@ class CompactSubgraph(nn.Module):
         exec_mode: str = "auto",
         fpga_max_rows: int | None = None,
         host_fallback: nn.Module | None = None,
+        fallback_on_error: bool = True,
     ) -> None:
         super().__init__()
         resolve_exec_mode(exec_mode)
@@ -431,6 +440,9 @@ class CompactSubgraph(nn.Module):
         self.exec_mode = exec_mode
         self.fpga_max_rows = fpga_max_rows
         self._host_fallback = host_fallback
+        self.fallback_on_error = bool(fallback_on_error)
+        self.tripped = False
+        self.fallback_errors = 0
         self.fpga_calls = 0
         self.host_calls = 0
         self._ops = list(ops)
@@ -447,6 +459,7 @@ class CompactSubgraph(nn.Module):
         exec_mode: str = "auto",
         fpga_max_rows: int | None = None,
         host_fallback: nn.Module | None = None,
+        fallback_on_error: bool = True,
     ) -> "CompactSubgraph":
         ops: list[list[int]] = []
         in_f: int | None = None
@@ -493,6 +506,7 @@ class CompactSubgraph(nn.Module):
             device, [tuple(o) for o in ops], in_f, cur_f,
             tx_fp16=tx_fp16, exec_mode=exec_mode,
             fpga_max_rows=fpga_max_rows, host_fallback=host_fallback,
+            fallback_on_error=fallback_on_error,
         )
 
     @classmethod
@@ -508,6 +522,7 @@ class CompactSubgraph(nn.Module):
         exec_mode: str = "auto",
         fpga_max_rows: int | None = None,
         host_fallback: nn.Module | None = None,
+        fallback_on_error: bool = True,
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -527,6 +542,7 @@ class CompactSubgraph(nn.Module):
             device, ops, in_f, out_f,
             tx_fp16=tx_fp16, exec_mode=exec_mode,
             fpga_max_rows=fpga_max_rows, host_fallback=host_fallback,
+            fallback_on_error=fallback_on_error,
         )
 
     @classmethod
@@ -542,6 +558,7 @@ class CompactSubgraph(nn.Module):
         exec_mode: str = "auto",
         fpga_max_rows: int | None = None,
         host_fallback: nn.Module | None = None,
+        fallback_on_error: bool = True,
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -561,6 +578,7 @@ class CompactSubgraph(nn.Module):
             device, ops, in_f, out_f,
             tx_fp16=tx_fp16, exec_mode=exec_mode,
             fpga_max_rows=fpga_max_rows, host_fallback=host_fallback,
+            fallback_on_error=fallback_on_error,
         )
 
     def extra_repr(self) -> str:
@@ -570,13 +588,15 @@ class CompactSubgraph(nn.Module):
             f"exec_mode={self.exec_mode!r}, graph_id={self._graph_id}"
         )
 
+    def reset_circuit_breaker(self) -> None:
+        self.tripped = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.ndim < 1 or x.shape[-1] != self.in_features:
             raise FpgaShapeError(f"Expected last dim {self.in_features}, got shape {tuple(x.shape)}")
-        if self._pool_epoch != self.fpga_device.pool_epoch:
-            raise FpgaInvalidHandleError(
-                f"CompactSubgraph graph_id={self._graph_id} invalidated by reset_pool()"
-            )
+        if self.tripped and self._host_fallback is not None:
+            self.host_calls += 1
+            return self._host_fallback(x)
         orig_shape = x.shape
         x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         if (
@@ -586,14 +606,32 @@ class CompactSubgraph(nn.Module):
         ):
             self.host_calls += 1
             return self._host_fallback(x)
-        self.fpga_calls += 1
-        out_2d = self.fpga_device.exec_compact_graph(
-            self._graph_id,
-            x_2d,
-            expected_epoch=self._pool_epoch,
-            tx_fp16=self.tx_fp16,
-            exec_mode=self.exec_mode,
-        )
+        try:
+            if self._pool_epoch != self.fpga_device.pool_epoch:
+                raise FpgaInvalidHandleError(
+                    f"CompactSubgraph graph_id={self._graph_id} invalidated by reset_pool()"
+                )
+            self.fpga_calls += 1
+            out_2d = self.fpga_device.exec_compact_graph(
+                self._graph_id,
+                x_2d,
+                expected_epoch=self._pool_epoch,
+                tx_fp16=self.tx_fp16,
+                exec_mode=self.exec_mode,
+            )
+        except (FpgaConnectionError, FpgaInvalidHandleError, FpgaError, OSError) as exc:
+            if self.fallback_on_error and self._host_fallback is not None:
+                self.tripped = True
+                self.fallback_errors += 1
+                self.host_calls += 1
+                warnings.warn(
+                    f"CompactSubgraph graph_id={self._graph_id} tripped circuit breaker ({exc}); "
+                    "falling back to host FP32",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return self._host_fallback(x)
+            raise
         out = out_2d.to(device=x.device, dtype=x.dtype)
         if len(orig_shape) == 1:
             return out.squeeze(0)

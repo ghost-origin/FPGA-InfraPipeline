@@ -121,6 +121,7 @@ def offload_module(
     offload_gru: bool = False,
     fpga_max_rows: int | None = None,
     tx_fp16: bool = False,
+    fallback_on_error: bool = True,
 ) -> OffloadReport:
     """Walk a PyTorch module and offload eligible Linear / FFN / MLP blocks to PYNQ-Z2.
 
@@ -155,10 +156,15 @@ def offload_module(
             ):
                 n_params = sum(p.numel() for p in mod.parameters())
                 if n_params >= min_params:
-                    fb = copy.deepcopy(mod).eval() if fpga_max_rows is not None else None
+                    fb = (
+                        copy.deepcopy(mod).eval()
+                        if (fpga_max_rows is not None or fallback_on_error)
+                        else None
+                    )
                     sg = CompactSubgraph.from_sequential(
                         mod, device=device, tx_fp16=tx_fp16,
                         fpga_max_rows=fpga_max_rows, host_fallback=fb,
+                        fallback_on_error=fallback_on_error,
                     )
                     report.compact_subgraphs += 1
                     report.offloaded_linear += len(lins)
@@ -288,7 +294,9 @@ def offload_module(
             act_fn = mod.activation
             act_name = getattr(act_fn, "__name__", type(act_fn).__name__).lower()
             if act_name in ("silu", "gelu", "relu"):
-                sg = _build_tx_ffn_subgraph(mod, device, act_name, fpga_max_rows, tx_fp16)
+                sg = _build_tx_ffn_subgraph(
+                    mod, device, act_name, fpga_max_rows, tx_fp16, fallback_on_error
+                )
                 if keep_originals:
                     mod._fpga_restore_info = {"kind": "transformer_ffn", "forward": mod.__dict__.get("forward")}
                 mod._fpga_tx_ffn = sg
@@ -411,10 +419,11 @@ def _build_tx_ffn_subgraph(
     act_name: str,
     fpga_max_rows: int | None,
     tx_fp16: bool,
+    fallback_on_error: bool = True,
 ) -> CompactSubgraph:
     norm_first = bool(mod.norm_first)
     fb = None
-    if fpga_max_rows is not None:
+    if fpga_max_rows is not None or fallback_on_error:
         class _HostTxFFN(nn.Module):
             def forward(self, t: torch.Tensor) -> torch.Tensor:
                 if norm_first:
@@ -424,11 +433,13 @@ def _build_tx_ffn_subgraph(
     if norm_first:
         return CompactSubgraph.from_pre_ln_ffn(
             mod.norm2, mod.linear1, mod.linear2, device=device, act=act_name,
-            residual=True, tx_fp16=tx_fp16, fpga_max_rows=fpga_max_rows, host_fallback=fb,
+            residual=True, tx_fp16=tx_fp16, fpga_max_rows=fpga_max_rows,
+            host_fallback=fb, fallback_on_error=fallback_on_error,
         )
     return CompactSubgraph.from_post_ln_ffn(
         mod.linear1, mod.linear2, mod.norm2, device=device, act=act_name,
-        residual=True, tx_fp16=tx_fp16, fpga_max_rows=fpga_max_rows, host_fallback=fb,
+        residual=True, tx_fp16=tx_fp16, fpga_max_rows=fpga_max_rows,
+        host_fallback=fb, fallback_on_error=fallback_on_error,
     )
 
 
@@ -466,6 +477,7 @@ def offload_ccpn_anchor(
     fpga_max_rows: int | None = 1024,
     keep_originals: bool = True,
     tx_fp16: bool = False,
+    fallback_on_error: bool = True,
 ) -> OffloadReport:
     """Offload strictly the 7 frozen CCPN anchor subgraphs, leaving redline heads FP32."""
     model.eval()
@@ -481,5 +493,6 @@ def offload_ccpn_anchor(
         fpga_max_rows=fpga_max_rows,
         tx_fp16=tx_fp16,
         keep_originals=keep_originals,
+        fallback_on_error=fallback_on_error,
         module_filter=lambda name, _m: name in _CCPN_ANCHOR_ALLOWLIST,
     )
