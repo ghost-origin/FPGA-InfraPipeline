@@ -25,6 +25,9 @@ models/**/*.onnx
 # Python and C++ build outputs
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .venv/
 venv/
 *.o

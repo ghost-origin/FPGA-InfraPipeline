@@ -1,4 +1,4 @@
-"""PyTorch nn.Module drop-in layers backed by PYNQ-Z2 v3 B=4 Q8_0 GEMM IP."""
+"""PyTorch nn.Module drop-in layers backed by PYNQ-Z2 v4 dual-precision GEMM IP."""
 
 from __future__ import annotations
 
@@ -6,11 +6,19 @@ import torch
 import torch.nn as nn
 
 from .autograd import FpgaLinearAutograd
-from .client import ACT_LINEAR, ACT_MAP, FpgaDevice, FutureTensor
+from .client import (
+    ACT_ARGMAX,
+    ACT_LINEAR,
+    FpgaDevice,
+    FutureTensor,
+    resolve_act_mode,
+    validate_precision,
+)
+from .exceptions import FpgaConfigError, FpgaInvalidHandleError, FpgaShapeError
 
 
-class Q8Linear(nn.Module):
-    """Drop-in replacement for nn.Linear executing forward on PYNQ-Z2 v3 B=4 GEMM."""
+class FpgaLinear(nn.Module):
+    """Drop-in replacement for nn.Linear executing forward on PYNQ-Z2 v4 GEMM."""
 
     def __init__(
         self,
@@ -26,13 +34,16 @@ class Q8Linear(nn.Module):
     ) -> None:
         super().__init__()
         if device is None:
-            raise ValueError("FpgaDevice must be provided to Q8Linear")
+            raise FpgaConfigError("FpgaDevice must be provided to FpgaLinear")
         self.in_features = int(in_features)
         self.out_features = int(out_features)
         self.fpga_device = device
-        self.act_mode = ACT_MAP[act]
-        self.trainable = trainable
-        self.precision = precision
+        self.act_name = "linear" if act is None else str(act)
+        self.act_mode = resolve_act_mode(act)
+        self.trainable = bool(trainable)
+        self.precision = validate_precision(precision)
+        if self.trainable and self.act_mode == ACT_ARGMAX:
+            raise FpgaConfigError("trainable=True cannot be combined with act='argmax'")
 
         if init_weight is not None:
             w_data = init_weight.detach().to(device="cpu", dtype=torch.float32).clone()
@@ -60,6 +71,14 @@ class Q8Linear(nn.Module):
         self.pad_in = pad_in
         self.pad_out = pad_out
         self.orig_out = orig_out
+        self._pool_epoch = self.fpga_device.pool_epoch
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self._has_bias}, precision={self.precision!r}, act={self.act_name!r}, "
+            f"trainable={self.trainable}, handle_id={self.handle_id}"
+        )
 
     @classmethod
     def from_linear(
@@ -69,7 +88,7 @@ class Q8Linear(nn.Module):
         act: str | None = None,
         trainable: bool = False,
         precision: str = "q8",
-    ) -> "Q8Linear":
+    ) -> "FpgaLinear":
         return cls(
             in_features=lin.in_features,
             out_features=lin.out_features,
@@ -86,9 +105,23 @@ class Q8Linear(nn.Module):
         """Re-quantize updated Parameter weights back to the same FPGA CMA handle."""
         if not self.trainable:
             return
-        self.fpga_device.load_weight(self.weight, self.bias, handle_id=self.handle_id, precision=self.precision)
+        if self._pool_epoch != self.fpga_device.pool_epoch:
+            raise FpgaInvalidHandleError(
+                f"FpgaLinear handle={self.handle_id} invalidated by reset_pool()"
+            )
+        self.fpga_device.load_weight(
+            self.weight, self.bias, handle_id=self.handle_id, precision=self.precision
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise FpgaShapeError(
+                f"Expected last dim {self.in_features}, got shape {tuple(x.shape)}"
+            )
+        if self._pool_epoch != self.fpga_device.pool_epoch:
+            raise FpgaInvalidHandleError(
+                f"FpgaLinear handle={self.handle_id} invalidated by reset_pool()"
+            )
         if self.trainable and torch.is_grad_enabled() and (
             x.requires_grad or self.weight.requires_grad
         ):
@@ -101,10 +134,11 @@ class Q8Linear(nn.Module):
                 self.pad_in,
                 self.out_features,
                 self.act_mode,
+                self._pool_epoch,
             )
 
         orig_shape = x.shape
-        x_2d = x.reshape(-1, orig_shape[-1])
+        x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         out_2d = self.fpga_device.exec_linear(
             handle_id=self.handle_id,
             x_2d=x_2d,
@@ -112,14 +146,27 @@ class Q8Linear(nn.Module):
             out_f=self.out_features,
             act_mode=self.act_mode,
             apply_bias=self._has_bias,
+            expected_epoch=self._pool_epoch,
         )
+        if self.act_mode == ACT_ARGMAX:
+            out_idx = out_2d.to(device=x.device)
+            if len(orig_shape) == 1:
+                return out_idx.squeeze(0)
+            if len(orig_shape) > 2:
+                return out_idx.reshape(*orig_shape[:-1])
+            return out_idx
         out = out_2d.to(device=x.device, dtype=x.dtype)
+        if len(orig_shape) == 1:
+            return out.squeeze(0)
         if len(orig_shape) > 2:
-            out = out.reshape(*orig_shape[:-1], self.out_features)
+            return out.reshape(*orig_shape[:-1], self.out_features)
         return out
 
     def forward_async(self, x: torch.Tensor) -> FutureTensor:
         return self.fpga_device.submit_async(self.forward, x)
+
+
+Q8Linear = FpgaLinear
 
 
 class FusedFFN(nn.Module):
@@ -143,35 +190,45 @@ class FusedFFN(nn.Module):
         self.fpga_device = device
         self.in_features = int(fc1.in_features)
         self.out_features = int(fc2.out_features)
-        self.act_name = act
-        self.act_mode = ACT_MAP[act]
+        self.act_name = "linear" if act is None else str(act)
+        self.act_mode = resolve_act_mode(act)
+        if self.act_mode == ACT_ARGMAX:
+            raise FpgaConfigError("FusedFFN does not support act='argmax'")
         self.residual = residual
         self.fc1_bias = fc1.bias is not None
         self.fc2_bias = fc2.bias is not None
         self.fpga_max_batch = fpga_max_batch
-        self.precision = precision
+        self.precision = validate_precision(precision)
         self.fpga_calls = 0
         self.host_calls = 0
 
-        h1, pad_in1, _, _ = device.load_weight(fc1.weight, fc1.bias, precision=precision)
-        h2, _, _, orig_out2 = device.load_weight(fc2.weight, fc2.bias, precision=precision)
+        h1, pad_in1, _, _ = device.load_weight(fc1.weight, fc1.bias, precision=self.precision)
+        h2, _, _, orig_out2 = device.load_weight(fc2.weight, fc2.bias, precision=self.precision)
         self.pad_in = pad_in1
         self.orig_out = orig_out2
         self._ops = [
             (h1, self.act_mode, 1 if self.fc1_bias else 0, 0),
             (h2, ACT_LINEAR, 1 if self.fc2_bias else 0, 1 if self.residual else 0),
         ]
-        if device._hw_version == 0:
+        if device.hw_version == 0:
             device.ping()
         self._graph_id: int | None = (
-            device.register_graph(self._ops, self.pad_in) if device._hw_version >= 4 else None
+            device.register_graph(self._ops, self.pad_in) if device.hw_version >= 4 else None
         )
+        self._pool_epoch = device.pool_epoch
         if fpga_max_batch is not None:
             self._host_fc1: nn.Linear | None = fc1
             self._host_fc2: nn.Linear | None = fc2
         else:
             self._host_fc1 = None
             self._host_fc2 = None
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"act={self.act_name!r}, residual={self.residual}, precision={self.precision!r}, "
+            f"graph_id={self._graph_id}, fpga_max_batch={self.fpga_max_batch}"
+        )
 
     def _run_host_act(self, h: torch.Tensor) -> torch.Tensor:
         if self.act_name == "gelu":
@@ -183,8 +240,12 @@ class FusedFFN(nn.Module):
         return h
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise FpgaShapeError(
+                f"Expected last dim {self.in_features}, got shape {tuple(x.shape)}"
+            )
         orig_shape = x.shape
-        x_2d = x.reshape(-1, orig_shape[-1])
+        x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         if (
             self.fpga_max_batch is not None
             and self._host_fc1 is not None
@@ -198,20 +259,32 @@ class FusedFFN(nn.Module):
                 out = out + x
             return out
 
+        if self._pool_epoch != self.fpga_device.pool_epoch:
+            raise FpgaInvalidHandleError(
+                f"FusedFFN graph_id={self._graph_id} invalidated by reset_pool()"
+            )
         self.fpga_calls += 1
         if self._graph_id is not None:
-            out_2d = self.fpga_device.exec_reg_graph(self._graph_id, x_2d, self.out_features)
+            out_2d = self.fpga_device.exec_reg_graph(
+                self._graph_id, x_2d, self.out_features, expected_epoch=self._pool_epoch
+            )
         else:
             out_2d = self.fpga_device.exec_graph(
                 ops=self._ops,
                 x_2d=x_2d,
                 in_f_pad=self.pad_in,
                 final_out_f=self.out_features,
+                expected_epoch=self._pool_epoch,
             )
         out = out_2d.to(device=x.device, dtype=x.dtype)
+        if len(orig_shape) == 1:
+            return out.squeeze(0)
         if len(orig_shape) > 2:
-            out = out.reshape(*orig_shape[:-1], self.out_features)
+            return out.reshape(*orig_shape[:-1], self.out_features)
         return out
+
+    def forward_async(self, x: torch.Tensor) -> FutureTensor:
+        return self.fpga_device.submit_async(self.forward, x)
 
 
 class FusedMLP(nn.Module):
@@ -227,43 +300,92 @@ class FusedMLP(nn.Module):
     ) -> None:
         super().__init__()
         if not layers:
-            raise ValueError("FusedMLP requires at least one nn.Linear layer")
+            raise FpgaConfigError("FusedMLP requires at least one nn.Linear layer")
+        for idx in range(len(layers) - 1):
+            if layers[idx].out_features != layers[idx + 1].in_features:
+                raise FpgaShapeError(
+                    f"FusedMLP layer {idx} out_features={layers[idx].out_features} "
+                    f"!= layer {idx + 1} in_features={layers[idx + 1].in_features}"
+                )
         self.fpga_device = device
         self.in_features = int(layers[0].in_features)
         self.out_features = int(layers[-1].out_features)
-        self.precision = precision
-        h_act = ACT_MAP[hidden_act]
-        f_act = ACT_MAP[final_act]
+        self.num_layers = len(layers)
+        self.hidden_act = hidden_act
+        self.final_act = final_act
+        self.precision = validate_precision(precision)
+        h_act = resolve_act_mode(hidden_act)
+        f_act = resolve_act_mode(final_act)
+        if h_act == ACT_ARGMAX:
+            raise FpgaConfigError("FusedMLP hidden_act cannot be 'argmax'")
+        if f_act == ACT_ARGMAX:
+            raise FpgaConfigError(
+                "FusedMLP does not support final_act='argmax'; use FpgaLinear(act='argmax') instead"
+            )
 
         self._ops: list[tuple[int, int, int, int]] = []
         self.pad_in = 0
         for idx, lin in enumerate(layers):
-            hid, pad_in, _, _ = device.load_weight(lin.weight, lin.bias, precision=precision)
+            hid, pad_in, _, _ = device.load_weight(lin.weight, lin.bias, precision=self.precision)
             if idx == 0:
                 self.pad_in = pad_in
             is_last = idx == len(layers) - 1
             self._ops.append(
                 (hid, f_act if is_last else h_act, 1 if lin.bias is not None else 0, 0)
             )
-        if device._hw_version == 0:
+        if device.hw_version == 0:
             device.ping()
         self._graph_id: int | None = (
-            device.register_graph(self._ops, self.pad_in) if device._hw_version >= 4 else None
+            device.register_graph(self._ops, self.pad_in) if device.hw_version >= 4 else None
+        )
+        self._pool_epoch = device.pool_epoch
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"num_layers={self.num_layers}, hidden_act={self.hidden_act!r}, "
+            f"final_act={self.final_act!r}, precision={self.precision!r}, graph_id={self._graph_id}"
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim < 1 or x.shape[-1] != self.in_features:
+            raise FpgaShapeError(
+                f"Expected last dim {self.in_features}, got shape {tuple(x.shape)}"
+            )
+        if self._pool_epoch != self.fpga_device.pool_epoch:
+            raise FpgaInvalidHandleError(
+                f"FusedMLP graph_id={self._graph_id} invalidated by reset_pool()"
+            )
         orig_shape = x.shape
-        x_2d = x.reshape(-1, orig_shape[-1])
+        x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         if self._graph_id is not None:
-            out_2d = self.fpga_device.exec_reg_graph(self._graph_id, x_2d, self.out_features)
+            out_2d = self.fpga_device.exec_reg_graph(
+                self._graph_id, x_2d, self.out_features, expected_epoch=self._pool_epoch
+            )
         else:
             out_2d = self.fpga_device.exec_graph(
                 ops=self._ops,
                 x_2d=x_2d,
                 in_f_pad=self.pad_in,
                 final_out_f=self.out_features,
+                expected_epoch=self._pool_epoch,
             )
         out = out_2d.to(device=x.device, dtype=x.dtype)
+        if len(orig_shape) == 1:
+            return out.squeeze(0)
         if len(orig_shape) > 2:
-            out = out.reshape(*orig_shape[:-1], self.out_features)
+            return out.reshape(*orig_shape[:-1], self.out_features)
         return out
+
+    def forward_async(self, x: torch.Tensor) -> FutureTensor:
+        return self.fpga_device.submit_async(self.forward, x)
+
+
+def sync_model_weights(module: nn.Module) -> int:
+    """Re-quantize and upload all trainable FpgaLinear layers inside a module."""
+    count = 0
+    for mod in module.modules():
+        if isinstance(mod, FpgaLinear) and mod.trainable:
+            mod.sync_weights()
+            count += 1
+    return count

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Callable
 
 import torch
 import torch.nn as nn
 
-from .client import FpgaDevice
-from .nn import FusedFFN, FusedMLP, Q8Linear
+from .client import FpgaDevice, validate_precision
+from .nn import FpgaLinear, FusedFFN, FusedMLP
 from .quant import pad_dim, q8_row_words, w4_row_words
 
 
@@ -49,7 +50,7 @@ def _extract_act_name(act_mod) -> str:
 
 def _wrap_mbart_style_ffn(layer: nn.Module, ffn: FusedFFN) -> None:
     """Redirect fc1->activation_fn->fc2 on a mBART/UniMERNet DecoderLayer into 1 fused RPC."""
-    state: dict[str, torch.Tensor] = {}
+    tls = threading.local()
 
     class _Fc1Trigger(nn.Module):
         def __init__(self) -> None:
@@ -57,12 +58,14 @@ def _wrap_mbart_style_ffn(layer: nn.Module, ffn: FusedFFN) -> None:
             self.ffn = ffn
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            state["y"] = ffn(x)
+            tls.y = self.ffn(x)
             return x.new_empty((*x.shape[:-1], 1))
 
     class _Fc2Return(nn.Module):
         def forward(self, _x: torch.Tensor) -> torch.Tensor:
-            return state.pop("y")
+            y = tls.y
+            del tls.y
+            return y
 
     class _NoOpAct(nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -75,7 +78,7 @@ def _wrap_mbart_style_ffn(layer: nn.Module, ffn: FusedFFN) -> None:
 
 def _wrap_bert_style_ffn(layer: nn.Module, ffn: FusedFFN) -> None:
     """Redirect intermediate.dense->act->output.dense on BERT/PP-DocLayoutV2 layers into 1 RPC."""
-    state: dict[str, torch.Tensor] = {}
+    tls = threading.local()
 
     class _InterTrigger(nn.Module):
         def __init__(self) -> None:
@@ -83,12 +86,14 @@ def _wrap_bert_style_ffn(layer: nn.Module, ffn: FusedFFN) -> None:
             self.ffn = ffn
 
         def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            state["y"] = ffn(hidden_states)
+            tls.y = self.ffn(hidden_states)
             return hidden_states.new_empty((*hidden_states.shape[:-1], 1))
 
     class _OutReturn(nn.Module):
         def forward(self, _x: torch.Tensor) -> torch.Tensor:
-            return state.pop("y")
+            y = tls.y
+            del tls.y
+            return y
 
     layer.intermediate = _InterTrigger()
     layer.output.dense = _OutReturn()
@@ -105,11 +110,13 @@ def offload_module(
     max_ffn_blocks: int | None = None,
     fpga_max_batch: int | None = None,
     precision: str = "q8",
+    keep_originals: bool = False,
 ) -> OffloadReport:
     """Walk a PyTorch module and offload eligible Linear / FFN / MLP blocks to PYNQ-Z2.
 
     Leaves unsupported/small layers and vision/CNN backbones on Host untouched.
     """
+    precision = validate_precision(precision)
     report = OffloadReport()
     budget_bytes = int(max_cma_mb * 1024 * 1024)
     used_bytes = int(device.ping().cma_used_mb * 1024 * 1024)
@@ -143,6 +150,11 @@ def offload_module(
                         report.offloaded_linear += len(lins)
                         report.params_offloaded += n_params
                         report.layer_names.append(f"{prefix}:FusedMLP({len(lins)}L)")
+                        if keep_originals:
+                            mod._fpga_restore_info = {
+                                "kind": "sequential",
+                                "children": list(mod._modules.items()),
+                            }
                         mod._modules.clear()
                         mod.add_module("fused_mlp", fused)
                         return
@@ -167,7 +179,17 @@ def offload_module(
                     est += _est_packed_bytes(fc2.in_features, fc2.out_features, fc2.bias is not None, precision)
                     n_params = fc1.weight.numel() + fc2.weight.numel()
                     if n_params >= min_params and _can_fit(est):
+                        orig_act = mod.activation_fn
+                        orig_drop = getattr(mod, "activation_dropout", None)
                         ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch, precision=precision)
+                        if keep_originals or fpga_max_batch is not None:
+                            mod._fpga_restore_info = {
+                                "kind": "mbart_ffn",
+                                "fc1": fc1,
+                                "fc2": fc2,
+                                "activation_fn": orig_act,
+                                "activation_dropout": orig_drop,
+                            }
                         _wrap_mbart_style_ffn(mod, ffn)
                         if hasattr(mod, "activation_dropout"):
                             mod.activation_dropout = 0.0
@@ -202,6 +224,12 @@ def offload_module(
                     n_params = fc1.weight.numel() + fc2.weight.numel()
                     if n_params >= min_params and _can_fit(est):
                         ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch, precision=precision)
+                        if keep_originals or fpga_max_batch is not None:
+                            mod._fpga_restore_info = {
+                                "kind": "bert_ffn",
+                                "intermediate": mod.intermediate,
+                                "out_dense": mod.output.dense,
+                            }
                         _wrap_bert_style_ffn(mod, ffn)
                         used_bytes += est
                         ffn_added += 1
@@ -214,7 +242,7 @@ def offload_module(
         # 3. Recurse over named children and replace eligible standalone nn.Linear
         for name, child in list(mod.named_children()):
             full_name = f"{prefix}.{name}" if prefix else name
-            if isinstance(child, (Q8Linear, FusedFFN, FusedMLP)):
+            if isinstance(child, (FpgaLinear, FusedFFN, FusedMLP)):
                 continue
             if isinstance(child, nn.Linear):
                 if only_fused_ffn:
@@ -231,15 +259,55 @@ def offload_module(
                 if not _can_fit(est):
                     report.skipped_cma_budget += 1
                     continue
-                q_lin = Q8Linear.from_linear(child, device=device, precision=precision)
+                q_lin = FpgaLinear.from_linear(child, device=device, precision=precision)
+                if keep_originals:
+                    orig_map = getattr(mod, "_fpga_restore_linears", None)
+                    if orig_map is None:
+                        orig_map = {}
+                        mod._fpga_restore_linears = orig_map
+                    orig_map[name] = child
                 setattr(mod, name, q_lin)
                 used_bytes += est
                 report.offloaded_linear += 1
                 report.params_offloaded += child.weight.numel()
-                report.layer_names.append(f"{full_name}:Q8Linear({child.in_features}->{child.out_features})")
+                report.layer_names.append(f"{full_name}:FpgaLinear({child.in_features}->{child.out_features})")
             else:
                 _recurse(child, full_name)
 
     _recurse(module, "")
     report.cma_used_mb = device.ping().cma_used_mb
     return report
+
+
+def restore_module(module: nn.Module) -> int:
+    """Restore blocks and Linear layers offloaded with keep_originals=True."""
+    restored = 0
+    for mod in list(module.modules()):
+        info = getattr(mod, "_fpga_restore_info", None)
+        if info is not None:
+            kind = info["kind"]
+            if kind == "sequential":
+                mod._modules.clear()
+                for name, child in info["children"]:
+                    mod.add_module(name, child)
+                restored += 1
+            elif kind == "mbart_ffn":
+                mod.fc1 = info["fc1"]
+                mod.fc2 = info["fc2"]
+                mod.activation_fn = info["activation_fn"]
+                if info["activation_dropout"] is not None:
+                    mod.activation_dropout = info["activation_dropout"]
+                restored += 1
+            elif kind == "bert_ffn":
+                mod.intermediate = info["intermediate"]
+                mod.output.dense = info["out_dense"]
+                restored += 1
+            delattr(mod, "_fpga_restore_info")
+
+        orig_map = getattr(mod, "_fpga_restore_linears", None)
+        if orig_map:
+            for name, orig_lin in orig_map.items():
+                setattr(mod, name, orig_lin)
+                restored += 1
+            delattr(mod, "_fpga_restore_linears")
+    return restored
