@@ -237,19 +237,53 @@ static void compact_layernorm(
         const float* rb = res_add ? (res_add + static_cast<size_t>(b) * dim) : nullptr;
         float* yb = y + static_cast<size_t>(b) * dim;
         float sum = 0.0f;
-        for (int i = 0; i < dim; ++i) {
+        int i = 0;
+#ifdef __ARM_NEON
+        float32x4_t vsum = vdupq_n_f32(0.0f);
+        for (; i + 3 < dim; i += 4) {
+            float32x4_t vv = vld1q_f32(xb + i);
+            if (rb) vv = vaddq_f32(vv, vld1q_f32(rb + i));
+            vst1q_f32(yb + i, vv);
+            vsum = vaddq_f32(vsum, vv);
+        }
+        float32x2_t s2 = vadd_f32(vget_low_f32(vsum), vget_high_f32(vsum));
+        sum = vget_lane_f32(vpadd_f32(s2, s2), 0);
+#endif
+        for (; i < dim; ++i) {
             float v = xb[i] + (rb ? rb[i] : 0.0f);
             yb[i] = v;
             sum += v;
         }
         const float mean = sum * inv_d;
         float sq = 0.0f;
-        for (int i = 0; i < dim; ++i) {
+        i = 0;
+#ifdef __ARM_NEON
+        float32x4_t vmean = vdupq_n_f32(mean);
+        float32x4_t vsq = vdupq_n_f32(0.0f);
+        for (; i + 3 < dim; i += 4) {
+            float32x4_t vd = vsubq_f32(vld1q_f32(yb + i), vmean);
+            vsq = vmlaq_f32(vsq, vd, vd);
+        }
+        float32x2_t q2 = vadd_f32(vget_low_f32(vsq), vget_high_f32(vsq));
+        sq = vget_lane_f32(vpadd_f32(q2, q2), 0);
+#endif
+        for (; i < dim; ++i) {
             float d = yb[i] - mean;
             sq += d * d;
         }
         const float inv_std = 1.0f / std::sqrt(sq * inv_d + ln.eps);
-        for (int i = 0; i < dim; ++i) {
+        i = 0;
+#ifdef __ARM_NEON
+        if (act_mode == ACT_LINEAR) {
+            float32x4_t vinv = vdupq_n_f32(inv_std);
+            for (; i + 3 < dim; i += 4) {
+                float32x4_t vn = vmulq_f32(vsubq_f32(vld1q_f32(yb + i), vmean), vinv);
+                if (use_aff) vn = vmlaq_f32(vld1q_f32(bptr + i), vn, vld1q_f32(wptr + i));
+                vst1q_f32(yb + i, vn);
+            }
+        }
+#endif
+        for (; i < dim; ++i) {
             float v = (yb[i] - mean) * inv_std;
             if (use_aff) v = v * wptr[i] + bptr[i];
             yb[i] = apply_act_compact(v, act_mode);
@@ -270,7 +304,22 @@ static inline void untile_compact_pl(
 ) {
     const int out_f = w.out_f;
     const float* bptr = use_b ? w.bias.data() : nullptr;
-    for (int r = 0; r < out_f; ++r) {
+    int r = 0;
+#ifdef __ARM_NEON
+    if (tile_b == 4 && hw_did) {
+        const int vec_end = out_f & ~3;
+        for (; r < vec_end; r += 4) {
+            float32x4x4_t v = vld4q_f32(y_hw + static_cast<size_t>(r) * 4);
+            for (int b = 0; b < 4; ++b) {
+                float* dst = dst_row_major + static_cast<size_t>(b) * out_f + r;
+                float32x4_t vb = v.val[b];
+                if (res_tile) vb = vaddq_f32(vb, vld1q_f32(res_tile + static_cast<size_t>(b) * out_f + r));
+                vst1q_f32(dst, vb);
+            }
+        }
+    }
+#endif
+    for (; r < out_f; ++r) {
         const float* src = y_hw + static_cast<size_t>(r) * tile_b;
         const float bv = (!hw_did && use_b) ? bptr[r] : 0.0f;
         for (int b = 0; b < tile_b; ++b) {
@@ -299,7 +348,8 @@ static void compact_gemm_pl(
     float* y,
     std::vector<float>& x_pad,
     std::vector<int8_t>& q_tmp,
-    std::vector<float>& s_tmp
+    std::vector<float>& s_tmp,
+    std::vector<uint8_t>& x_packed
 ) {
     const int in_f = w.in_f, out_f = w.out_f, pad_n = meta.n;
     const bool use_b = apply_bias && w.has_bias;
@@ -309,17 +359,45 @@ static void compact_gemm_pl(
         hw_act = ACT_LINEAR;
     }
     const bool hw_did = (hw_act == act_mode) && (!use_b || hw_use_bias);
-    x_pad.assign(static_cast<size_t>(pad_n), 0.0f);
-    q_tmp.resize(static_cast<size_t>(pad_n));
-    s_tmp.resize(static_cast<size_t>(pad_n >> 5));
+    const bool pre_q = (batch >= 32);
+    const int ng32 = pad_n >> 5;
+    const size_t s_bytes = static_cast<size_t>((ng32 + 1) >> 1) * 8u;
+    const size_t x_row_bytes = pynq_llm::FpgaGemvDriver::packed_row_bytes(pad_n);
+    if (pre_q) {
+        x_packed.resize(static_cast<size_t>(batch) * x_row_bytes);
+        #pragma omp parallel
+        {
+            std::vector<float> xpad_t(static_cast<size_t>(pad_n), 0.0f);
+            std::vector<int8_t> q_t(static_cast<size_t>(pad_n));
+            std::vector<float> s_t(static_cast<size_t>(ng32));
+            #pragma omp for schedule(static)
+            for (int b = 0; b < batch; ++b) {
+                std::memcpy(xpad_t.data(), x + static_cast<size_t>(b) * in_f, static_cast<size_t>(in_f) * sizeof(float));
+                pynq_llm::quantize_vec_q8(xpad_t.data(), pad_n, q_t.data(), s_t.data());
+                uint8_t* dst = x_packed.data() + static_cast<size_t>(b) * x_row_bytes;
+                std::memset(dst, 0, s_bytes);
+                std::memcpy(dst, s_t.data(), static_cast<size_t>(ng32) * sizeof(float));
+                std::memcpy(dst + s_bytes, q_t.data(), static_cast<size_t>(pad_n));
+            }
+        }
+    } else {
+        x_pad.assign(static_cast<size_t>(pad_n), 0.0f);
+        q_tmp.resize(static_cast<size_t>(pad_n));
+        s_tmp.resize(static_cast<size_t>(ng32));
+    }
     int prev_slot = -1, prev_b0 = 0, prev_tb = 0;
     for (int b0 = 0, ti = 0; b0 < batch; b0 += 4, ++ti) {
         const int slot = ti & 1;
         const int tb = std::min(4, batch - b0);
-        for (int b = 0; b < tb; ++b) {
-            std::memcpy(x_pad.data(), x + static_cast<size_t>(b0 + b) * in_f, static_cast<size_t>(in_f) * sizeof(float));
-            pynq_llm::quantize_vec_q8(x_pad.data(), pad_n, q_tmp.data(), s_tmp.data());
-            drv.stage_input_x_slot(slot, q_tmp.data(), s_tmp.data(), pad_n, b);
+        if (pre_q) {
+            drv.stage_raw_x_slot(slot, x_packed.data() + static_cast<size_t>(b0) * x_row_bytes,
+                                 static_cast<size_t>(tb) * x_row_bytes);
+        } else {
+            for (int b = 0; b < tb; ++b) {
+                std::memcpy(x_pad.data(), x + static_cast<size_t>(b0 + b) * in_f, static_cast<size_t>(in_f) * sizeof(float));
+                pynq_llm::quantize_vec_q8(x_pad.data(), pad_n, q_tmp.data(), s_tmp.data());
+                drv.stage_input_x_slot(slot, q_tmp.data(), s_tmp.data(), pad_n, b);
+            }
         }
         const float* prev_y = (prev_slot >= 0) ? drv.wait_slot(prev_slot, nullptr) : nullptr;
         drv.launch_slot(slot, meta, tb, static_cast<int>(hw_act), hw_use_bias, false);
@@ -484,7 +562,7 @@ public:
                         ? drv->get_handle(w.pl_handle_id) : nullptr;
                 if (meta != nullptr) {
                     compact_gemm_pl(*drv, *meta, w, src, batch, op.act_mode, use_bias, rptr, dst,
-                                    pl_x_pad_, pl_q_tmp_, pl_s_tmp_);
+                                    pl_x_pad_, pl_q_tmp_, pl_s_tmp_, pl_x_packed_);
                 } else {
                     compact_gemm_q8_g16(w, src, batch, op.act_mode, use_bias, rptr, dst);
                 }
@@ -555,6 +633,7 @@ private:
     std::vector<float> pl_x_pad_;
     std::vector<int8_t> pl_q_tmp_;
     std::vector<float> pl_s_tmp_;
+    std::vector<uint8_t> pl_x_packed_;
 };
 
 } // namespace fpga_tensor
