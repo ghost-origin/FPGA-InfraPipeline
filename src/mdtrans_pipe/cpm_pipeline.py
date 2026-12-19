@@ -20,6 +20,7 @@ from pathlib import Path
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:64,garbage_collection_threshold:0.6")
 
 import numpy as np
 import pypdfium2 as pdfium
@@ -283,9 +284,11 @@ def _init_slack_hybrid_models(
     fpga_device=None,
     fpga_max_batch: int | None = None,
     profile_name: str = "slack",
+    precision: str = "q8",
+    max_ffn_blocks: int = 1,
 ):
     """Initialize HybridModel on CUDA (batch_ratio=1, keeping ocr_rec on GPU for fast crop rec)
-    and offload slack-budgeted fused Transformer FFN blocks to PYNQ-Z2 v3."""
+    and offload slack-budgeted fused Transformer FFN blocks to PYNQ-Z2 v4."""
     from src.fpga_torch import offload_module
 
     os.environ["MINERU_HYBRID_BATCH_RATIO"] = "1"
@@ -299,9 +302,9 @@ def _init_slack_hybrid_models(
     if fpga_device is not None:
         fpga_device.reset_pool()
         fpga_device.reset_telemetry()
+        start_layer = max(0, 8 - max_ffn_blocks)
+        suffixes = tuple(f"layers.{idx}" for idx in range(start_layer, 8))
 
-        # Keep PP-DocLayoutV2 ReadingOrder (B=1208 prefill-scale) on GPU;
-        # offload pure decode-regime UniMERNet-small Decoder layers.7 FusedFFN to PYNQ-Z2 v3.
         dec_core = hybrid_model.mfr_model.model.decoder.model.decoder
         dec_core.eval()
         dec_rep = offload_module(
@@ -310,10 +313,11 @@ def _init_slack_hybrid_models(
             min_params=65536,
             fuse_ffn=True,
             only_fused_ffn=True,
-            max_ffn_blocks=1,
+            max_ffn_blocks=max_ffn_blocks,
             max_cma_mb=98.0,
-            module_filter=lambda p, _m: p.endswith("layers.7"),
+            module_filter=lambda p, _m: p.endswith(suffixes),
             fpga_max_batch=fpga_max_batch,
+            precision=precision,
         )
         gc.collect()
         if torch.cuda.is_available():
@@ -322,6 +326,7 @@ def _init_slack_hybrid_models(
         fpga_report = {
             "enabled": True,
             "profile": profile_name,
+            "precision": precision,
             "ocr_rec_cpu": ocr_rec_cpu,
             "fpga_max_batch": fpga_max_batch,
             "reading_order_linears": 0,
@@ -605,6 +610,8 @@ def run_cpm_fpga(
     vlm_cache_ratio: float | None = None,
     offload_profile: str = "slack",
     johnson_schedule: bool = True,
+    precision: str = "q8",
+    max_ffn_blocks: int = 1,
 ) -> PipelineRunReport:
     """CPM 3-tier heterogeneous pipeline supporting 'slack', 'gpulock', and 'max_vram' profiles."""
     if offload_profile not in ("slack", "gpulock", "max_vram"):
@@ -612,7 +619,7 @@ def run_cpm_fpga(
     is_gpulock = offload_profile == "gpulock"
     is_cuda_sidecar = offload_profile in ("slack", "gpulock")
     if vlm_cache_ratio is None:
-        vlm_cache_ratio = 0.35 if is_cuda_sidecar else 0.50
+        vlm_cache_ratio = 0.25 if is_cuda_sidecar else 0.50
 
     _configure_tf32()
     os.environ["MINERU_HYBRID_BATCH_RATIO"] = "1"
@@ -628,24 +635,27 @@ def run_cpm_fpga(
     fpga_dev = FpgaDevice(fpga_host, fpga_port, rx_fp16=False)
     fpga_dev.ping()
 
+    # Load HybridModel FIRST + empty_cache() so TurbMind reserves KV cache from lower free pool (-844 MB+!)
     if is_cuda_sidecar:
         hybrid_model, fpga_offload_rep = _init_slack_hybrid_models(
             lang="ch",
             inline_formula_enable=True,
             fpga_device=fpga_dev,
-            fpga_max_batch=(4 if is_gpulock else None),
+            fpga_max_batch=4,
             profile_name=offload_profile,
-        )
-        predictor = ModelSingleton().get_model(
-            "lmdeploy-engine", model_path=None, server_url=None, cache_max_entry_count=vlm_cache_ratio
+            precision=precision,
+            max_ffn_blocks=max_ffn_blocks,
         )
     else:
         hybrid_model, fpga_offload_rep = _init_cpu_hybrid_models(
             lang="ch", inline_formula_enable=True, fpga_device=fpga_dev
         )
-        predictor = ModelSingleton().get_model(
-            "lmdeploy-engine", model_path=None, server_url=None, cache_max_entry_count=vlm_cache_ratio
-        )
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    predictor = ModelSingleton().get_model(
+        "lmdeploy-engine", model_path=None, server_url=None, cache_max_entry_count=vlm_cache_ratio
+    )
     init_s = time.perf_counter() - t_total0
 
     specs = _plan_doc_specs(pdf_paths, out_root, chunk_size)
@@ -687,7 +697,7 @@ def run_cpm_fpga(
 
     def _sidecar_worker():
         s5_docs: dict[int, object] = {}
-        sidecar_stream = torch.cuda.Stream() if (is_cuda_sidecar and torch.cuda.is_available()) else None
+        sidecar_stream = None
         try:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="s3_s4") as pool:
                 while True:
@@ -704,9 +714,11 @@ def run_cpm_fpga(
                             with gpu_lock:
                                 merged = _run_sidecars_split(
                                     hybrid_model, pils, vlm_out, True, spec["ocr_enable"],
-                                    batch_ratio=1, parallel_s3_s4=True, sidecar_pool=pool,
+                                    batch_ratio=1, parallel_s3_s4=False, sidecar_pool=pool,
                                     timing=ct, cuda_stream=sidecar_stream,
                                 )
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
                         else:
                             merged = vlm_out
 
@@ -737,6 +749,8 @@ def run_cpm_fpga(
                         doc_summaries.append(
                             _render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"])
                         )
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
         except BaseException as exc:
             worker_errors.append(exc)
         finally:
@@ -808,6 +822,7 @@ def run_cpm_fpga(
         "total_wall_ms": round(tel.total_wall_ms, 2),
         "eff_weight_bw_gbps": round(tel.eff_weight_bw_gbps, 3),
         "eff_reuse_bw_gbps": round(tel.eff_reuse_bw_gbps, 3),
+        "equiv_q8_reuse_bw_gbps": round(tel.equiv_q8_reuse_bw_gbps, 3),
         "total_tx_mb": round(tel.total_bytes_tx / (1024 ** 2), 3),
         "total_rx_mb": round(tel.total_bytes_rx / (1024 ** 2), 3),
     }
@@ -834,7 +849,7 @@ def run_cpm_fpga(
         vlm_busy_s=round(vlm_busy_s, 3),
         vlm_duty_pct=round(duty_pct, 1),
         vlm_cache_ratio=vlm_cache_ratio,
-        sidecar_device="gpulock_cuda+pynq1_v3" if is_gpulock else ("cuda_stream+pynq1_v3" if is_cuda_sidecar else "cpu+pynq1_v3"),
+        sidecar_device="gpulock_cuda+pynq1_v4" if is_gpulock else ("cuda_stream+pynq1_v4" if is_cuda_sidecar else "cpu+pynq1_v4"),
         fpga_stats=fpga_stats,
         chunks=[asdict(c) for c in ordered_chunks],
         docs=[asdict(d) for d in doc_summaries],

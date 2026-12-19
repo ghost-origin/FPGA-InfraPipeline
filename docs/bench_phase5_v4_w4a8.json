@@ -1,0 +1,867 @@
+{
+  "vivado_post_route": {
+    "v3": {
+      "lut": 28860,
+      "lut_avail": 53200,
+      "ff": 31116,
+      "ff_avail": 106400,
+      "bram36": 66,
+      "bram_avail": 140,
+      "dsp": 176,
+      "dsp_avail": 220,
+      "fclk_mhz": 100.0,
+      "wns_ns": 0.59,
+      "whs_ns": 0.011,
+      "failing_endpoints": 0,
+      "latches": 0
+    },
+    "v4": {
+      "lut": 39870,
+      "lut_avail": 53200,
+      "ff": 46403,
+      "ff_avail": 106400,
+      "bram36": 120,
+      "bram_avail": 140,
+      "dsp": 212,
+      "dsp_avail": 220,
+      "fclk_mhz": 100.0,
+      "wns_ns": 0.435,
+      "whs_ns": 0.017,
+      "wpws_ns": 3.75,
+      "failing_endpoints": 0,
+      "total_endpoints": 146699,
+      "latches": 0
+    }
+  },
+  "hls_v4_run_history": {
+    "run1": {
+      "dsp": 392,
+      "lut": 152797,
+      "clk_ns": 16.233
+    },
+    "run2": {
+      "dsp": 212,
+      "lut": 105297,
+      "bram18k": 216,
+      "clk_ns": 8.695
+    },
+    "run3": {
+      "dsp": 176,
+      "lut": 99313,
+      "bram18k": 200,
+      "ff": 63364,
+      "clk_ns": 8.695
+    },
+    "run4": {
+      "dsp": 196,
+      "lut": 85637,
+      "bram18k": 216,
+      "ff": 60252,
+      "clk_ns": 8.695,
+      "vivado_combined_lut": 58049,
+      "vivado_gemv0_dsp": 140,
+      "vivado_gemv0_bram36": 84
+    },
+    "run5": {
+      "dsp": 220,
+      "lut": 81709,
+      "bram18k": 288,
+      "ff": 54364,
+      "clk_ns": 8.695,
+      "csim_pass": 7,
+      "subcores": 4
+    }
+  },
+  "fpga_torch_unit_v3": {
+    "hw_ping": {
+      "hw_version": 3,
+      "max_batch": 4,
+      "weight_count": 4,
+      "cma_total_mb": 104.0,
+      "cma_used_mb": 7.3125
+    },
+    "gemm_scaling_768x3072": [
+      {
+        "batch": 1,
+        "board_ms": 1.49,
+        "wall_ms": 2.584,
+        "eff_bw_gbps": 1.781,
+        "cos_sim": 0.999978,
+        "max_err": 0.01265
+      },
+      {
+        "batch": 2,
+        "board_ms": 1.712,
+        "wall_ms": 3.052,
+        "eff_bw_gbps": 3.101,
+        "cos_sim": 0.999978,
+        "max_err": 0.01407
+      },
+      {
+        "batch": 4,
+        "board_ms": 2.015,
+        "wall_ms": 3.433,
+        "eff_bw_gbps": 5.269,
+        "cos_sim": 0.999978,
+        "max_err": 0.01612
+      },
+      {
+        "batch": 8,
+        "board_ms": 4.032,
+        "wall_ms": 6.383,
+        "eff_bw_gbps": 5.266,
+        "cos_sim": 0.999978,
+        "max_err": 0.01482
+      },
+      {
+        "batch": 16,
+        "board_ms": 8.064,
+        "wall_ms": 12.26,
+        "eff_bw_gbps": 5.267,
+        "cos_sim": 0.999979,
+        "max_err": 0.01744
+      }
+    ],
+    "rl_fused_mlp": {
+      "sep_ms": 3.401,
+      "fused_ms": 2.002,
+      "speedup": 1.7,
+      "cos_sim": 0.999951
+    },
+    "fused_ffn_b4": {
+      "sep_ms": 9.826,
+      "fused_ms": 8.418,
+      "speedup": 1.17,
+      "cos_sim": 0.999944
+    },
+    "rl_autograd_training": {
+      "loss_start": 18.9887,
+      "loss_end": 0.5196
+    },
+    "real_model_offload": {
+      "reading_order_linears": 39,
+      "unimernet_decoder_linears": 80,
+      "unimernet_fused_ffn": 8,
+      "total_cma_used_mb": 92.04,
+      "skipped_cma_budget": 0
+    }
+  },
+  "fpga_torch_unit_v4": {
+    "hw_ping": {
+      "hw_version": 4,
+      "max_batch": 4,
+      "weight_count": 3,
+      "cma_total_mb": 100.0,
+      "cma_used_mb": 7.171875
+    },
+    "gemm_scaling_768x3072": [
+      {
+        "batch": 1,
+        "board_ms": 1.427,
+        "wall_ms": 15.397,
+        "eff_bw_gbps": 1.86,
+        "cos_sim": 0.999978,
+        "max_err": 0.01266
+      },
+      {
+        "batch": 2,
+        "board_ms": 1.517,
+        "wall_ms": 2.464,
+        "eff_bw_gbps": 3.499,
+        "cos_sim": 0.999978,
+        "max_err": 0.01407
+      },
+      {
+        "batch": 4,
+        "board_ms": 1.68,
+        "wall_ms": 2.954,
+        "eff_bw_gbps": 6.321,
+        "cos_sim": 0.999978,
+        "max_err": 0.01612
+      },
+      {
+        "batch": 8,
+        "board_ms": 3.237,
+        "wall_ms": 5.424,
+        "eff_bw_gbps": 6.559,
+        "cos_sim": 0.999979,
+        "max_err": 0.01482
+      },
+      {
+        "batch": 16,
+        "board_ms": 6.441,
+        "wall_ms": 10.304,
+        "eff_bw_gbps": 6.593,
+        "cos_sim": 0.999979,
+        "max_err": 0.01744
+      }
+    ],
+    "rl_fused_mlp": {
+      "sep_ms": 2.72,
+      "fused_ms": 1.373,
+      "speedup": 1.98,
+      "cos_sim": 0.999948
+    },
+    "fused_ffn_b4": {
+      "sep_ms": 5.788,
+      "fused_ms": 4.087,
+      "speedup": 1.42,
+      "cos_sim": 0.999943
+    },
+    "fused_ffn_w4a8": {
+      "b4": {
+        "board_ms": 1.796,
+        "wall_ms": 2.898,
+        "equiv_q8_reuse_bw_gbps": 11.822,
+        "cos_sim": 0.995557
+      },
+      "b16": {
+        "board_ms": 6.982,
+        "wall_ms": 8.989,
+        "equiv_q8_reuse_bw_gbps": 12.164,
+        "cos_sim": 0.995448
+      }
+    },
+    "reload_stress_10": {
+      "q8_min_cos": 0.999975,
+      "w4_min_cos": 0.997448
+    },
+    "rl_autograd_training": {
+      "loss_start": 20.3694,
+      "loss_end": 0.514
+    },
+    "real_model_offload": {
+      "reading_order_linears": 39,
+      "unimernet_decoder_linears": 80,
+      "unimernet_fused_ffn": 8,
+      "total_cma_used_mb": 92.04,
+      "skipped_cma_budget": 0
+    }
+  },
+  "mdtrans_core_39p": {
+    "baseline": {
+      "mode": "baseline_serial_gpu",
+      "chunk_size": 12,
+      "total_pages": 39,
+      "total_wall_s": 103.486,
+      "init_s": 11.369,
+      "exec_s": 91.417,
+      "sec_per_page_total": 2.653,
+      "sec_per_page_exec": 2.344,
+      "peak_vram_mb": 7183.6,
+      "vlm_busy_s": 82.658,
+      "vlm_duty_pct": 90.4,
+      "vlm_cache_ratio": 0.35,
+      "sidecar_device": "cuda",
+      "fpga_stats": {
+        "enabled": false
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\baseline_core\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12220,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 44.3
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\baseline_core\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47961,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 32.1
+        }
+      ]
+    },
+    "v3_cpm_slack_johnson": {
+      "mode": "cpm_slack_fpga",
+      "chunk_size": 12,
+      "total_pages": 39,
+      "total_wall_s": 92.935,
+      "init_s": 7.016,
+      "exec_s": 85.491,
+      "sec_per_page_total": 2.383,
+      "sec_per_page_exec": 2.192,
+      "peak_vram_mb": 6997.6,
+      "vlm_busy_s": 84.999,
+      "vlm_duty_pct": 99.4,
+      "vlm_cache_ratio": 0.35,
+      "sidecar_device": "cuda_stream+cpu_ocrrec+pynq1_v3",
+      "fpga_stats": {
+        "enabled": true,
+        "profile": "slack",
+        "ocr_rec_cpu": true,
+        "reading_order_linears": 0,
+        "reading_order_fused_ffn": 0,
+        "unimernet_decoder_linears": 2,
+        "unimernet_fused_ffn": 1,
+        "offloaded_linears": 2,
+        "params_offloaded_m": 4.72,
+        "cma_used_mb": 5.06,
+        "skipped_cma_budget": 0,
+        "layers": [
+          "layers.7:FusedFFN(768->3072->768,gelu)"
+        ],
+        "johnson_schedule": true,
+        "total_ops": 396,
+        "total_graph_ops": 198,
+        "total_batch_items": 3387,
+        "total_board_ms": 5693.32,
+        "total_wall_ms": 6109.09,
+        "eff_weight_bw_gbps": 0.893,
+        "eff_reuse_bw_gbps": 3.158,
+        "total_tx_mb": 2.801,
+        "total_rx_mb": 9.926
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_core\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12210,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 12.7
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_core\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47961,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 50.7
+        }
+      ]
+    },
+    "v4_cpm_slack_w4": {
+      "mode": "cpm_slack_fpga",
+      "chunk_size": 12,
+      "total_pages": 39,
+      "total_wall_s": 91.343,
+      "init_s": 6.878,
+      "exec_s": 84.111,
+      "sec_per_page_total": 2.342,
+      "sec_per_page_exec": 2.157,
+      "peak_vram_mb": 7847.6,
+      "vlm_busy_s": 83.628,
+      "vlm_duty_pct": 99.4,
+      "vlm_cache_ratio": 0.25,
+      "sidecar_device": "cuda_stream+pynq1_v4",
+      "fpga_stats": {
+        "enabled": true,
+        "profile": "slack",
+        "precision": "w4",
+        "ocr_rec_cpu": false,
+        "fpga_max_batch": 4,
+        "reading_order_linears": 0,
+        "reading_order_fused_ffn": 0,
+        "unimernet_decoder_linears": 4,
+        "unimernet_fused_ffn": 2,
+        "offloaded_linears": 4,
+        "params_offloaded_m": 9.44,
+        "cma_used_mb": 5.06,
+        "skipped_cma_budget": 0,
+        "layers": [
+          "layers.6:FusedFFN(768->3072->768,gelu)",
+          "layers.7:FusedFFN(768->3072->768,gelu)"
+        ],
+        "johnson_schedule": true,
+        "gpu_lock": false,
+        "ffn_fpga_calls": 56,
+        "ffn_host_calls": 340,
+        "total_ops": 112,
+        "total_graph_ops": 56,
+        "total_batch_items": 84,
+        "total_board_ms": 85.54,
+        "total_wall_ms": 143.97,
+        "eff_weight_bw_gbps": 1.738,
+        "eff_reuse_bw_gbps": 2.607,
+        "equiv_q8_reuse_bw_gbps": 5.213,
+        "total_tx_mb": 0.07,
+        "total_rx_mb": 0.247
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_core\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12051,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 13.1
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_core\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47134,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 44.7
+        }
+      ]
+    },
+    "v4_vs_baseline": {
+      "exec_saved_s": 7.31,
+      "exec_reduction_pct": 7.99,
+      "total_saved_s": 12.14,
+      "total_reduction_pct": 11.73
+    },
+    "v3_cpm_max_vram": {
+      "mode": "cpm_3tier_fpga_torch",
+      "chunk_size": 12,
+      "total_pages": 39,
+      "total_wall_s": 265.334,
+      "init_s": 11.404,
+      "exec_s": 253.389,
+      "sec_per_page_total": 6.803,
+      "sec_per_page_exec": 6.497,
+      "peak_vram_mb": 6239.6,
+      "vlm_busy_s": 82.228,
+      "vlm_duty_pct": 32.5,
+      "vlm_cache_ratio": 0.5,
+      "sidecar_device": "cpu+pynq1_v3",
+      "fpga_stats": {
+        "enabled": true,
+        "reading_order_linears": 39,
+        "unimernet_decoder_linears": 80,
+        "unimernet_fused_ffn": 8,
+        "params_offloaded_m": 85.79,
+        "cma_used_mb": 92.04,
+        "skipped_cma_budget": 0,
+        "total_ops": 13376,
+        "total_graph_ops": 1584,
+        "total_batch_items": 490952,
+        "total_board_ms": 101908.75,
+        "total_wall_ms": 135054.8,
+        "eff_weight_bw_gbps": 1.026,
+        "total_tx_mb": 403.541,
+        "total_rx_mb": 1215.629
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_fpga_core\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12236,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 46.7
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_fpga_core\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47442,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 27.0
+        }
+      ]
+    }
+  },
+  "mdtrans_all_90p": {
+    "baseline": {
+      "mode": "baseline_serial_gpu",
+      "chunk_size": 12,
+      "total_pages": 90,
+      "total_wall_s": 177.903,
+      "init_s": 8.026,
+      "exec_s": 168.853,
+      "sec_per_page_total": 1.977,
+      "sec_per_page_exec": 1.876,
+      "peak_vram_mb": 7183.6,
+      "vlm_busy_s": 148.87,
+      "vlm_duty_pct": 88.2,
+      "vlm_cache_ratio": 0.35,
+      "sidecar_device": "cuda",
+      "fpga_stats": {
+        "enabled": false
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\baseline_all\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 11963,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 26.2
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\baseline_all\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47959,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 34.1
+        },
+        {
+          "doc": "03_gear_design_29p",
+          "pages": 29,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\baseline_all\\03_gear_design_29p\\03_gear_design_29p.md",
+          "md_chars": 12946,
+          "inline_formulas": 12,
+          "display_formulas": 28,
+          "s6_render_ms": 13.9
+        },
+        {
+          "doc": "04_eda_lab2_22p",
+          "pages": 22,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\baseline_all\\04_eda_lab2_22p\\04_eda_lab2_22p.md",
+          "md_chars": 3671,
+          "inline_formulas": 0,
+          "display_formulas": 1,
+          "s6_render_ms": 9.0
+        }
+      ]
+    },
+    "v3_cpm_concurrent": {
+      "mode": "cpm_slack_fpga",
+      "chunk_size": 12,
+      "total_pages": 90,
+      "total_wall_s": 190.189,
+      "init_s": 8.928,
+      "exec_s": 180.338,
+      "sec_per_page_total": 2.113,
+      "sec_per_page_exec": 2.004,
+      "peak_vram_mb": 7849.4,
+      "vlm_busy_s": 179.741,
+      "vlm_duty_pct": 99.7,
+      "vlm_cache_ratio": 0.35,
+      "sidecar_device": "cuda_stream+pynq1_v3",
+      "fpga_stats": {
+        "enabled": true,
+        "profile": "slack",
+        "ocr_rec_cpu": false,
+        "reading_order_linears": 0,
+        "reading_order_fused_ffn": 0,
+        "unimernet_decoder_linears": 2,
+        "unimernet_fused_ffn": 1,
+        "offloaded_linears": 2,
+        "params_offloaded_m": 4.72,
+        "cma_used_mb": 5.06,
+        "skipped_cma_budget": 0,
+        "layers": [
+          "layers.7:FusedFFN(768->3072->768,gelu)"
+        ],
+        "johnson_schedule": true,
+        "total_ops": 1500,
+        "total_graph_ops": 750,
+        "total_batch_items": 7089,
+        "total_board_ms": 12190.69,
+        "total_wall_ms": 13302.53,
+        "eff_weight_bw_gbps": 0.914,
+        "eff_reuse_bw_gbps": 3.087,
+        "total_tx_mb": 5.881,
+        "total_rx_mb": 20.78
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12057,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 14.7
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47963,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 36.4
+        },
+        {
+          "doc": "03_gear_design_29p",
+          "pages": 29,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\03_gear_design_29p\\03_gear_design_29p.md",
+          "md_chars": 13011,
+          "inline_formulas": 17,
+          "display_formulas": 29,
+          "s6_render_ms": 32.9
+        },
+        {
+          "doc": "04_eda_lab2_22p",
+          "pages": 22,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\04_eda_lab2_22p\\04_eda_lab2_22p.md",
+          "md_chars": 3661,
+          "inline_formulas": 0,
+          "display_formulas": 1,
+          "s6_render_ms": 12.5
+        }
+      ]
+    },
+    "v3_cpm_gpulock": {
+      "mode": "cpm_gpulock_roofline_fpga",
+      "chunk_size": 12,
+      "total_pages": 90,
+      "total_wall_s": 186.138,
+      "init_s": 9.619,
+      "exec_s": 175.451,
+      "sec_per_page_total": 2.068,
+      "sec_per_page_exec": 1.949,
+      "peak_vram_mb": 7863.1,
+      "vlm_busy_s": 169.641,
+      "vlm_duty_pct": 96.7,
+      "vlm_cache_ratio": 0.35,
+      "sidecar_device": "gpulock_cuda+pynq1_v3",
+      "fpga_stats": {
+        "enabled": true,
+        "profile": "gpulock",
+        "ocr_rec_cpu": false,
+        "fpga_max_batch": 4,
+        "reading_order_linears": 0,
+        "reading_order_fused_ffn": 0,
+        "unimernet_decoder_linears": 2,
+        "unimernet_fused_ffn": 1,
+        "offloaded_linears": 2,
+        "params_offloaded_m": 4.72,
+        "cma_used_mb": 5.06,
+        "skipped_cma_budget": 0,
+        "layers": [
+          "layers.7:FusedFFN(768->3072->768,gelu)"
+        ],
+        "johnson_schedule": true,
+        "gpu_lock": true,
+        "ffn_fpga_calls": 0,
+        "ffn_host_calls": 0,
+        "total_ops": 634,
+        "total_graph_ops": 317,
+        "total_batch_items": 531,
+        "total_board_ms": 1337.99,
+        "total_wall_ms": 1608.27,
+        "eff_weight_bw_gbps": 1.258,
+        "eff_reuse_bw_gbps": 2.107,
+        "total_tx_mb": 0.454,
+        "total_rx_mb": 1.561
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12073,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 14.5
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47961,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 31.3
+        },
+        {
+          "doc": "03_gear_design_29p",
+          "pages": 29,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\03_gear_design_29p\\03_gear_design_29p.md",
+          "md_chars": 13114,
+          "inline_formulas": 12,
+          "display_formulas": 28,
+          "s6_render_ms": 42.6
+        },
+        {
+          "doc": "04_eda_lab2_22p",
+          "pages": 22,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\04_eda_lab2_22p\\04_eda_lab2_22p.md",
+          "md_chars": 3672,
+          "inline_formulas": 0,
+          "display_formulas": 1,
+          "s6_render_ms": 9.1
+        }
+      ]
+    },
+    "v4_cpm_gpulock_w4_c025": {
+      "mode": "cpm_gpulock_roofline_fpga",
+      "chunk_size": 12,
+      "total_pages": 90,
+      "total_wall_s": 174.888,
+      "init_s": 7.035,
+      "exec_s": 167.158,
+      "sec_per_page_total": 1.943,
+      "sec_per_page_exec": 1.857,
+      "peak_vram_mb": 7691.6,
+      "vlm_busy_s": 160.682,
+      "vlm_duty_pct": 96.1,
+      "vlm_cache_ratio": 0.25,
+      "sidecar_device": "gpulock_cuda+pynq1_v4",
+      "fpga_stats": {
+        "enabled": true,
+        "profile": "gpulock",
+        "precision": "w4",
+        "ocr_rec_cpu": false,
+        "fpga_max_batch": 4,
+        "reading_order_linears": 0,
+        "reading_order_fused_ffn": 0,
+        "unimernet_decoder_linears": 4,
+        "unimernet_fused_ffn": 2,
+        "offloaded_linears": 4,
+        "params_offloaded_m": 9.44,
+        "cma_used_mb": 5.06,
+        "skipped_cma_budget": 0,
+        "layers": [
+          "layers.6:FusedFFN(768->3072->768,gelu)",
+          "layers.7:FusedFFN(768->3072->768,gelu)"
+        ],
+        "johnson_schedule": true,
+        "gpu_lock": true,
+        "ffn_fpga_calls": 634,
+        "ffn_host_calls": 856,
+        "total_ops": 1268,
+        "total_graph_ops": 634,
+        "total_batch_items": 1062,
+        "total_board_ms": 980.65,
+        "total_wall_ms": 1456.77,
+        "eff_weight_bw_gbps": 1.716,
+        "eff_reuse_bw_gbps": 2.874,
+        "equiv_q8_reuse_bw_gbps": 5.749,
+        "total_tx_mb": 0.89,
+        "total_rx_mb": 3.121
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12016,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 13.6
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47134,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 30.4
+        },
+        {
+          "doc": "03_gear_design_29p",
+          "pages": 29,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\03_gear_design_29p\\03_gear_design_29p.md",
+          "md_chars": 13004,
+          "inline_formulas": 17,
+          "display_formulas": 29,
+          "s6_render_ms": 34.6
+        },
+        {
+          "doc": "04_eda_lab2_22p",
+          "pages": 22,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_gpulock_all\\04_eda_lab2_22p\\04_eda_lab2_22p.md",
+          "md_chars": 3671,
+          "inline_formulas": 0,
+          "display_formulas": 1,
+          "s6_render_ms": 9.1
+        }
+      ]
+    },
+    "v4_cpm_slack_w4_c020": {
+      "mode": "cpm_slack_fpga",
+      "chunk_size": 12,
+      "total_pages": 90,
+      "total_wall_s": 167.273,
+      "init_s": 6.923,
+      "exec_s": 159.613,
+      "sec_per_page_total": 1.859,
+      "sec_per_page_exec": 1.773,
+      "peak_vram_mb": 7563.6,
+      "vlm_busy_s": 156.674,
+      "vlm_duty_pct": 98.2,
+      "vlm_cache_ratio": 0.2,
+      "sidecar_device": "cuda_stream+pynq1_v4",
+      "fpga_stats": {
+        "enabled": true,
+        "profile": "slack",
+        "precision": "w4",
+        "ocr_rec_cpu": false,
+        "fpga_max_batch": 4,
+        "reading_order_linears": 0,
+        "reading_order_fused_ffn": 0,
+        "unimernet_decoder_linears": 4,
+        "unimernet_fused_ffn": 2,
+        "offloaded_linears": 4,
+        "params_offloaded_m": 9.44,
+        "cma_used_mb": 5.06,
+        "skipped_cma_budget": 0,
+        "layers": [
+          "layers.6:FusedFFN(768->3072->768,gelu)",
+          "layers.7:FusedFFN(768->3072->768,gelu)"
+        ],
+        "johnson_schedule": true,
+        "gpu_lock": false,
+        "ffn_fpga_calls": 634,
+        "ffn_host_calls": 866,
+        "total_ops": 1268,
+        "total_graph_ops": 634,
+        "total_batch_items": 1062,
+        "total_board_ms": 981.23,
+        "total_wall_ms": 1522.53,
+        "eff_weight_bw_gbps": 1.715,
+        "eff_reuse_bw_gbps": 2.873,
+        "equiv_q8_reuse_bw_gbps": 5.745,
+        "total_tx_mb": 0.89,
+        "total_rx_mb": 3.121
+      },
+      "docs": [
+        {
+          "doc": "01_control_stability_23p",
+          "pages": 23,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\01_control_stability_23p\\01_control_stability_23p.md",
+          "md_chars": 12056,
+          "inline_formulas": 139,
+          "display_formulas": 15,
+          "s6_render_ms": 13.0
+        },
+        {
+          "doc": "02_hamiltonian_nn_16p",
+          "pages": 16,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\02_hamiltonian_nn_16p\\02_hamiltonian_nn_16p.md",
+          "md_chars": 47961,
+          "inline_formulas": 56,
+          "display_formulas": 7,
+          "s6_render_ms": 30.2
+        },
+        {
+          "doc": "03_gear_design_29p",
+          "pages": 29,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\03_gear_design_29p\\03_gear_design_29p.md",
+          "md_chars": 13023,
+          "inline_formulas": 17,
+          "display_formulas": 29,
+          "s6_render_ms": 28.3
+        },
+        {
+          "doc": "04_eda_lab2_22p",
+          "pages": 22,
+          "md_path": "G:\\EDA exp\\exp_final_optimize_workflow\\output\\cpm_slack_all\\04_eda_lab2_22p\\04_eda_lab2_22p.md",
+          "md_chars": 3712,
+          "inline_formulas": 0,
+          "display_formulas": 1,
+          "s6_render_ms": 91.2
+        }
+      ]
+    },
+    "v4_slack_vs_baseline": {
+      "exec_saved_s": 9.24,
+      "exec_reduction_pct": 5.47,
+      "total_saved_s": 10.63,
+      "total_reduction_pct": 5.98,
+      "vram_prefix_saved_mb": 526.0
+    }
+  }
+}

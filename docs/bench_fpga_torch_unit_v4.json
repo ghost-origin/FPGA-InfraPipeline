@@ -1,0 +1,92 @@
+{
+  "hw_ping": {
+    "hw_version": 4,
+    "max_batch": 4,
+    "weight_count": 3,
+    "cma_total_mb": 100.0,
+    "cma_used_mb": 7.171875
+  },
+  "gemm_scaling_768x3072": [
+    {
+      "batch": 1,
+      "board_ms": 1.427,
+      "wall_ms": 15.397,
+      "eff_bw_gbps": 1.86,
+      "cos_sim": 0.999978,
+      "max_err": 0.01266
+    },
+    {
+      "batch": 2,
+      "board_ms": 1.517,
+      "wall_ms": 2.464,
+      "eff_bw_gbps": 3.499,
+      "cos_sim": 0.999978,
+      "max_err": 0.01407
+    },
+    {
+      "batch": 4,
+      "board_ms": 1.68,
+      "wall_ms": 2.954,
+      "eff_bw_gbps": 6.321,
+      "cos_sim": 0.999978,
+      "max_err": 0.01612
+    },
+    {
+      "batch": 8,
+      "board_ms": 3.237,
+      "wall_ms": 5.424,
+      "eff_bw_gbps": 6.559,
+      "cos_sim": 0.999979,
+      "max_err": 0.01482
+    },
+    {
+      "batch": 16,
+      "board_ms": 6.441,
+      "wall_ms": 10.304,
+      "eff_bw_gbps": 6.593,
+      "cos_sim": 0.999979,
+      "max_err": 0.01744
+    }
+  ],
+  "rl_fused_mlp": {
+    "sep_ms": 2.72,
+    "fused_ms": 1.373,
+    "speedup": 1.98,
+    "cos_sim": 0.999948
+  },
+  "fused_ffn_b4": {
+    "sep_ms": 5.788,
+    "fused_ms": 4.087,
+    "speedup": 1.42,
+    "cos_sim": 0.999943
+  },
+  "fused_ffn_w4a8": {
+    "b4": {
+      "board_ms": 1.796,
+      "wall_ms": 2.898,
+      "equiv_q8_reuse_bw_gbps": 11.822,
+      "cos_sim": 0.995557
+    },
+    "b16": {
+      "board_ms": 6.982,
+      "wall_ms": 8.989,
+      "equiv_q8_reuse_bw_gbps": 12.164,
+      "cos_sim": 0.995448
+    }
+  },
+  "reload_stress_10": {
+    "q8_min_cos": 0.999975,
+    "w4_min_cos": 0.997448
+  },
+  "rl_autograd_training": {
+    "loss_start": 20.3694,
+    "loss_end": 0.514
+  },
+  "real_model_offload": {
+    "reading_order_linears": 39,
+    "unimernet_decoder_linears": 80,
+    "unimernet_fused_ffn": 8,
+    "total_cma_used_mb": 92.04,
+    "skipped_cma_budget": 0
+  }
+}

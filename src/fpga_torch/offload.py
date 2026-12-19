@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from .client import FpgaDevice
 from .nn import FusedFFN, FusedMLP, Q8Linear
-from .quant import pad_dim, q8_row_words
+from .quant import pad_dim, q8_row_words, w4_row_words
 
 
 @dataclass
@@ -26,10 +26,10 @@ class OffloadReport:
     layer_names: list[str] = field(default_factory=list)
 
 
-def _est_packed_bytes(in_f: int, out_f: int, has_bias: bool) -> int:
+def _est_packed_bytes(in_f: int, out_f: int, has_bias: bool, precision: str = "q8") -> int:
     pad_in = pad_dim(in_f, 32)
     pad_out = pad_dim(out_f, 8)
-    _, s_words, w_words = q8_row_words(pad_in)
+    _, s_words, w_words = w4_row_words(pad_in) if precision == "w4" else q8_row_words(pad_in)
     total = pad_out * (s_words + w_words) * 8
     if has_bias:
         total += pad_out * 4
@@ -52,6 +52,10 @@ def _wrap_mbart_style_ffn(layer: nn.Module, ffn: FusedFFN) -> None:
     state: dict[str, torch.Tensor] = {}
 
     class _Fc1Trigger(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ffn = ffn
+
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             state["y"] = ffn(x)
             return x.new_empty((*x.shape[:-1], 1))
@@ -74,6 +78,10 @@ def _wrap_bert_style_ffn(layer: nn.Module, ffn: FusedFFN) -> None:
     state: dict[str, torch.Tensor] = {}
 
     class _InterTrigger(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ffn = ffn
+
         def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             state["y"] = ffn(hidden_states)
             return hidden_states.new_empty((*hidden_states.shape[:-1], 1))
@@ -96,6 +104,7 @@ def offload_module(
     only_fused_ffn: bool = False,
     max_ffn_blocks: int | None = None,
     fpga_max_batch: int | None = None,
+    precision: str = "q8",
 ) -> OffloadReport:
     """Walk a PyTorch module and offload eligible Linear / FFN / MLP blocks to PYNQ-Z2.
 
@@ -122,12 +131,12 @@ def offload_module(
             acts = [c for c in children if isinstance(c, (nn.ReLU, nn.GELU, nn.SiLU))]
             if len(lins) >= 2 and len(lins) + len(acts) == len(children):
                 if all(lin.in_features <= 5120 for lin in lins):
-                    est = sum(_est_packed_bytes(l.in_features, l.out_features, l.bias is not None) for l in lins)
+                    est = sum(_est_packed_bytes(l.in_features, l.out_features, l.bias is not None, precision) for l in lins)
                     n_params = sum(l.weight.numel() for l in lins)
                     if n_params >= min_params and _can_fit(est):
                         h_act = _extract_act_name(acts[0]) if acts else "relu"
                         f_act = _extract_act_name(children[-1]) if not isinstance(children[-1], nn.Linear) else None
-                        fused = FusedMLP(lins, device=device, hidden_act=h_act, final_act=f_act)
+                        fused = FusedMLP(lins, device=device, hidden_act=h_act, final_act=f_act, precision=precision)
                         used_bytes += est
                         ffn_added += 1
                         report.fused_mlp_blocks += 1
@@ -154,11 +163,11 @@ def offload_module(
             if fc1.in_features <= 5120 and fc2.in_features <= 5120:
                 act_name = _extract_act_name(mod.activation_fn)
                 if act_name in ("gelu", "silu", "relu"):
-                    est = _est_packed_bytes(fc1.in_features, fc1.out_features, fc1.bias is not None)
-                    est += _est_packed_bytes(fc2.in_features, fc2.out_features, fc2.bias is not None)
+                    est = _est_packed_bytes(fc1.in_features, fc1.out_features, fc1.bias is not None, precision)
+                    est += _est_packed_bytes(fc2.in_features, fc2.out_features, fc2.bias is not None, precision)
                     n_params = fc1.weight.numel() + fc2.weight.numel()
                     if n_params >= min_params and _can_fit(est):
-                        ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch)
+                        ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch, precision=precision)
                         _wrap_mbart_style_ffn(mod, ffn)
                         if hasattr(mod, "activation_dropout"):
                             mod.activation_dropout = 0.0
@@ -188,11 +197,11 @@ def offload_module(
             if fc1.in_features <= 5120 and fc2.in_features <= 5120:
                 act_name = _extract_act_name(mod.intermediate.intermediate_act_fn)
                 if act_name in ("gelu", "silu", "relu"):
-                    est = _est_packed_bytes(fc1.in_features, fc1.out_features, fc1.bias is not None)
-                    est += _est_packed_bytes(fc2.in_features, fc2.out_features, fc2.bias is not None)
+                    est = _est_packed_bytes(fc1.in_features, fc1.out_features, fc1.bias is not None, precision)
+                    est += _est_packed_bytes(fc2.in_features, fc2.out_features, fc2.bias is not None, precision)
                     n_params = fc1.weight.numel() + fc2.weight.numel()
                     if n_params >= min_params and _can_fit(est):
-                        ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch)
+                        ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch, precision=precision)
                         _wrap_bert_style_ffn(mod, ffn)
                         used_bytes += est
                         ffn_added += 1
@@ -218,11 +227,11 @@ def offload_module(
                 if child.in_features > 5120:
                     report.skipped_too_wide += 1
                     continue
-                est = _est_packed_bytes(child.in_features, child.out_features, child.bias is not None)
+                est = _est_packed_bytes(child.in_features, child.out_features, child.bias is not None, precision)
                 if not _can_fit(est):
                     report.skipped_cma_budget += 1
                     continue
-                q_lin = Q8Linear.from_linear(child, device=device)
+                q_lin = Q8Linear.from_linear(child, device=device, precision=precision)
                 setattr(mod, name, q_lin)
                 used_bytes += est
                 report.offloaded_linear += 1

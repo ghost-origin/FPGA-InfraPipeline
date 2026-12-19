@@ -5,7 +5,7 @@ param(
     [switch]$FlashBitstream,
     [switch]$StartTensorServer,
     [int]$TensorPort = 5001,
-    [int]$CmaMb = 104,
+    [int]$CmaMb = 100,
     [switch]$VerifySync
 )
 

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .quant import pack_input_q8_batch, pack_weight_q8_4ch, q8_row_words
+from .quant import pack_input_q8_batch, pack_weight_q8_4ch, pack_weight_w4_4ch, q8_row_words
 
 TENSOR_MAGIC = 0x46504741
 
@@ -21,7 +21,11 @@ TCMD_RESET_POOL = 2
 TCMD_LOAD_WEIGHT = 3
 TCMD_EXEC_LINEAR = 4
 TCMD_EXEC_GRAPH = 5
+TCMD_REGISTER_GRAPH = 6
+TCMD_EXEC_REG_GRAPH = 7
 
+TFLAG_HAS_BIAS = 0x1
+TFLAG_WEIGHT_W4 = 0x2
 TFLAG_RX_FP16 = 0x2
 
 ACT_LINEAR = 0
@@ -80,6 +84,7 @@ class DeviceTelemetry:
     total_wall_ms: float = 0.0
     total_weight_bytes_read: int = 0
     total_eff_weight_bytes: int = 0
+    total_q8_equiv_weight_bytes: int = 0
     total_bytes_tx: int = 0
     total_bytes_rx: int = 0
     cma_used_mb: float = 0.0
@@ -95,6 +100,12 @@ class DeviceTelemetry:
         if self.total_board_us <= 0:
             return 0.0
         return (self.total_eff_weight_bytes / 1e9) / (self.total_board_us / 1e6)
+
+    @property
+    def equiv_q8_reuse_bw_gbps(self) -> float:
+        if self.total_board_us <= 0:
+            return 0.0
+        return (self.total_q8_equiv_weight_bytes / 1e9) / (self.total_board_us / 1e6)
 
 
 class FutureTensor:
@@ -129,7 +140,10 @@ class FpgaDevice:
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fpga_rpc")
         self._next_handle = 1
-        self._weight_meta: dict[int, tuple[int, int, int, int]] = {}  # id -> (pad_in, pad_out, orig_out, w_bytes)
+        self._next_graph_id = 1
+        self._hw_version: int = 0
+        self._weight_meta: dict[int, tuple[int, int, int, int, int, str]] = {}
+        self._graph_meta: dict[int, tuple[list[tuple[int, int, int, int]], int]] = {}
         self.telemetry = DeviceTelemetry()
 
     def _ensure_conn(self) -> socket.socket:
@@ -162,6 +176,7 @@ class FpgaDevice:
             )
             if status != 0:
                 raise RuntimeError(f"FPGA ping failed with status={status}")
+            self._hw_version = int(hw_ver)
             self.telemetry.cma_used_mb = cma_used_kb / 1024.0
             return PingInfo(
                 hw_version=hw_ver,
@@ -182,7 +197,9 @@ class FpgaDevice:
             if status != 0:
                 raise RuntimeError(f"FPGA reset_pool failed with status={status}")
             self._next_handle = 1
+            self._next_graph_id = 1
             self._weight_meta.clear()
+            self._graph_meta.clear()
             self.telemetry.cma_used_mb = cma_used_kb / 1024.0
 
     def load_weight(
@@ -190,14 +207,19 @@ class FpgaDevice:
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
         handle_id: int | None = None,
+        precision: str = "q8",
     ) -> tuple[int, int, int, int]:
-        """Upload & pin Q8_0 4-channel weight (+ optional FP32 bias) in board CMA pool.
-
-        Returns (handle_id, pad_in, pad_out, orig_out).
-        """
-        packed_w, pad_in, pad_out = pack_weight_q8_4ch(weight)
+        """Upload & pin Q8_0 or W4A8 4-channel weight (+ optional FP32 bias) in board CMA pool."""
+        is_w4 = precision == "w4"
+        if is_w4:
+            packed_w, pad_in, pad_out = pack_weight_w4_4ch(weight)
+        else:
+            packed_w, pad_in, pad_out = pack_weight_q8_4ch(weight)
+        _, s_words, w_words = q8_row_words(pad_in)
+        q8_equiv_bytes = pad_out * (s_words + w_words) * 8
         orig_out = int(weight.shape[0])
-        has_bias = 1 if bias is not None else 0
+        flags = (TFLAG_HAS_BIAS if bias is not None else 0) | (TFLAG_WEIGHT_W4 if is_w4 else 0)
+        has_bias = bias is not None
         bias_bytes = b""
         if bias is not None:
             b_np = np.zeros(pad_out, dtype=np.float32)
@@ -210,7 +232,7 @@ class FpgaDevice:
                 handle_id = self._next_handle
                 self._next_handle += 1
             sock = self._ensure_conn()
-            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_LOAD_WEIGHT, handle_id, pad_in, pad_out, has_bias)
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_LOAD_WEIGHT, handle_id, pad_in, pad_out, flags)
             sock.sendall(hdr)
             sock.sendall(packed_w)
             if has_bias:
@@ -222,7 +244,7 @@ class FpgaDevice:
                 raise RuntimeError(
                     f"FPGA load_weight failed (status={status}, handle={handle_id}, shape=({pad_out},{pad_in}))"
                 )
-            self._weight_meta[handle_id] = (pad_in, pad_out, orig_out, len(packed_w))
+            self._weight_meta[handle_id] = (pad_in, pad_out, orig_out, len(packed_w), q8_equiv_bytes, precision)
             self.telemetry.cma_used_mb = cma_used_kb / 1024.0
             return handle_id, pad_in, pad_out, orig_out
 
@@ -274,6 +296,7 @@ class FpgaDevice:
             n_tiles = (batch_size + 3) // 4
             self.telemetry.total_weight_bytes_read += w_bytes * n_tiles
             self.telemetry.total_eff_weight_bytes += w_bytes * batch_size
+            self.telemetry.total_q8_equiv_weight_bytes += meta[4] * batch_size
         else:
             pad_out = out_f
         self.telemetry.total_ops += 1
@@ -343,6 +366,7 @@ class FpgaDevice:
             if m is not None:
                 self.telemetry.total_weight_bytes_read += m[3] * n_tiles
                 self.telemetry.total_eff_weight_bytes += m[3] * batch_size
+                self.telemetry.total_q8_equiv_weight_bytes += m[4] * batch_size
         self.telemetry.total_ops += len(ops)
         self.telemetry.total_graph_ops += 1
         self.telemetry.total_batch_items += batch_size
@@ -351,6 +375,69 @@ class FpgaDevice:
         self.telemetry.total_bytes_tx += 24 + len(op_bytes) + len(x_payload)
         self.telemetry.total_bytes_rx += 16 + out_bytes
 
+        out_dtype = np.float16 if self.rx_fp16 else np.float32
+        out_np = np.frombuffer(raw_out, dtype=out_dtype).reshape(batch_size, last_pad_out)
+        if final_out_f != last_pad_out:
+            out_np = out_np[:, :final_out_f]
+        if self.rx_fp16:
+            return torch.from_numpy(out_np.astype(np.float32, copy=True))
+        return torch.from_numpy(out_np.copy())
+
+    def register_graph(self, ops: list[tuple[int, int, int, int]], in_f_pad: int) -> int:
+        """Persist a fused multi-layer graph descriptor on tensor_server v4+."""
+        op_bytes = b"".join(struct.pack(_GRAPH_OP_FMT, *op) for op in ops)
+        with self._lock:
+            gid = self._next_graph_id
+            self._next_graph_id += 1
+            sock = self._ensure_conn()
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_REGISTER_GRAPH, gid, len(ops), in_f_pad, 0)
+            sock.sendall(hdr)
+            sock.sendall(op_bytes)
+            status, cma_used_kb, _, _ = struct.unpack(
+                _STATUS_RESP_FMT, _recv_exact(sock, _STATUS_RESP_SIZE)
+            )
+            if status != 0:
+                raise RuntimeError(f"FPGA register_graph failed (status={status}, gid={gid})")
+            self._graph_meta[gid] = (list(ops), int(in_f_pad))
+            self.telemetry.cma_used_mb = cma_used_kb / 1024.0
+            return gid
+
+    def exec_reg_graph(self, graph_id: int, x_2d: torch.Tensor, final_out_f: int) -> torch.Tensor:
+        """Execute a previously registered graph by ID (zero descriptor bytes per call)."""
+        batch_size = int(x_2d.shape[0])
+        if batch_size == 0:
+            return torch.empty((0, final_out_f), dtype=torch.float32)
+        ops, in_f_pad = self._graph_meta[graph_id]
+        flags = TFLAG_RX_FP16 if self.rx_fp16 else 0
+        x_payload = pack_input_q8_batch(x_2d, in_f_pad)
+        t0 = time.perf_counter()
+        with self._lock:
+            sock = self._ensure_conn()
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_EXEC_REG_GRAPH, graph_id, batch_size, 0, flags)
+            sock.sendall(hdr)
+            sock.sendall(x_payload)
+            status, elapsed_us, out_bytes, _ = struct.unpack(
+                _EXEC_RESP_FMT, _recv_exact(sock, _EXEC_RESP_SIZE)
+            )
+            if status != 0:
+                raise RuntimeError(f"FPGA exec_reg_graph failed (status={status}, gid={graph_id})")
+            raw_out = _recv_exact(sock, out_bytes)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        last_pad_out = self._weight_meta[ops[-1][0]][1]
+        n_tiles = (batch_size + 3) // 4
+        for op in ops:
+            m = self._weight_meta.get(op[0])
+            if m is not None:
+                self.telemetry.total_weight_bytes_read += m[3] * n_tiles
+                self.telemetry.total_eff_weight_bytes += m[3] * batch_size
+                self.telemetry.total_q8_equiv_weight_bytes += m[4] * batch_size
+        self.telemetry.total_ops += len(ops)
+        self.telemetry.total_graph_ops += 1
+        self.telemetry.total_batch_items += batch_size
+        self.telemetry.total_board_us += elapsed_us
+        self.telemetry.total_wall_ms += wall_ms
+        self.telemetry.total_bytes_tx += 24 + len(x_payload)
+        self.telemetry.total_bytes_rx += 16 + out_bytes
         out_dtype = np.float16 if self.rx_fp16 else np.float32
         out_np = np.frombuffer(raw_out, dtype=out_dtype).reshape(batch_size, last_pad_out)
         if final_out_f != last_pad_out:

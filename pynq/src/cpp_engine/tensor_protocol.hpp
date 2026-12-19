@@ -6,17 +6,27 @@ namespace fpga_tensor {
 
 constexpr uint32_t TENSOR_MAGIC = 0x46504741u; // "FPGA"
 
-constexpr uint32_t TCMD_PING        = 1u;
-constexpr uint32_t TCMD_RESET_POOL  = 2u;
-constexpr uint32_t TCMD_LOAD_WEIGHT = 3u;
-constexpr uint32_t TCMD_EXEC_LINEAR = 4u;
-constexpr uint32_t TCMD_EXEC_GRAPH  = 5u;
+constexpr uint32_t TCMD_PING           = 1u;
+constexpr uint32_t TCMD_RESET_POOL     = 2u;
+constexpr uint32_t TCMD_LOAD_WEIGHT    = 3u;
+constexpr uint32_t TCMD_EXEC_LINEAR    = 4u;
+constexpr uint32_t TCMD_EXEC_GRAPH     = 5u;
+constexpr uint32_t TCMD_REGISTER_GRAPH = 6u;
+constexpr uint32_t TCMD_EXEC_REG_GRAPH = 7u;
 
-constexpr uint32_t ACT_LINEAR = 0u; // FPGA direct
-constexpr uint32_t ACT_RELU   = 1u; // FPGA fused ReLU
-constexpr uint32_t ACT_ARGMAX = 2u; // FPGA fused Argmax only
-constexpr uint32_t ACT_GELU   = 3u; // FPGA linear + ARM NEON GELU tanh approx
-constexpr uint32_t ACT_SILU   = 4u; // FPGA linear + ARM NEON SiLU
+// arg3 flags for TCMD_LOAD_WEIGHT
+constexpr uint32_t TFLAG_HAS_BIAS  = 0x1u;
+constexpr uint32_t TFLAG_WEIGHT_W4 = 0x2u;
+
+// arg3 flags for TCMD_EXEC_LINEAR / TCMD_EXEC_GRAPH / TCMD_EXEC_REG_GRAPH
+constexpr uint32_t TFLAG_APPLY_BIAS = 0x1u;
+constexpr uint32_t TFLAG_RX_FP16    = 0x2u;
+
+constexpr uint32_t ACT_LINEAR = 0u; // PL direct
+constexpr uint32_t ACT_RELU   = 1u; // PL fused ReLU
+constexpr uint32_t ACT_ARGMAX = 2u; // PL fused Argmax only
+constexpr uint32_t ACT_GELU   = 3u; // PL v4 256-entry PWL LUT GELU
+constexpr uint32_t ACT_SILU   = 4u; // PL v4 256-entry PWL LUT SiLU
 
 constexpr uint32_t STATUS_OK = 0u;
 constexpr uint32_t STATUS_ERR_BAD_MAGIC   = 1u;

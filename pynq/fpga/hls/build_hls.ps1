@@ -7,6 +7,7 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ExportDir | Out-Null
 
 Copy-Item -Force (Join-Path $HlsSrc "q8_gemv_accel.hpp") $WorkDir
+Copy-Item -Force (Join-Path $HlsSrc "act_luts.hpp") $WorkDir
 Copy-Item -Force (Join-Path $HlsSrc "q8_gemv_accel.cpp") $WorkDir
 Copy-Item -Force (Join-Path $HlsSrc "tb_q8_gemv.cpp") $WorkDir
 Copy-Item -Force (Join-Path $HlsSrc "run_hls.tcl") $WorkDir

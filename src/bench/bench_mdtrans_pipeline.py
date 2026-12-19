@@ -24,7 +24,15 @@ ALL_DOCS = [
 ]
 
 
-def _run_single_mode(mode: str, docs_group: str, chunk_size: int, out_json: pathlib.Path) -> None:
+def _run_single_mode(
+    mode: str,
+    docs_group: str,
+    chunk_size: int,
+    out_json: pathlib.Path,
+    precision: str = "q8",
+    max_ffn_blocks: int = 1,
+    vlm_cache_ratio: float = 0.25,
+) -> None:
     from src.mdtrans_pipe import run_baseline, run_cpm_fpga
 
     names = CORE_DOCS if docs_group == "core" else ALL_DOCS
@@ -34,15 +42,18 @@ def _run_single_mode(mode: str, docs_group: str, chunk_size: int, out_json: path
         rep = run_baseline(pdf_paths, out_root, chunk_size=chunk_size)
     elif mode == "cpm_slack":
         rep = run_cpm_fpga(
-            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=0.35, offload_profile="slack"
+            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=vlm_cache_ratio,
+            offload_profile="slack", precision=precision, max_ffn_blocks=max_ffn_blocks,
         )
     elif mode == "cpm_gpulock":
         rep = run_cpm_fpga(
-            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=0.35, offload_profile="gpulock"
+            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=vlm_cache_ratio,
+            offload_profile="gpulock", precision=precision, max_ffn_blocks=max_ffn_blocks,
         )
     else:
         rep = run_cpm_fpga(
-            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=0.50, offload_profile="max_vram"
+            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=0.50,
+            offload_profile="max_vram", precision=precision, max_ffn_blocks=max_ffn_blocks,
         )
 
     out_json.write_text(json.dumps(asdict(rep), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -76,12 +87,15 @@ def main() -> None:
     ap.add_argument("--mode", choices=["baseline", "cpm_slack", "cpm_gpulock", "cpm_max_vram", "both"], default="both")
     ap.add_argument("--docs", choices=["core", "all"], default="core")
     ap.add_argument("--chunk-size", type=int, default=12)
+    ap.add_argument("--precision", choices=["q8", "w4"], default="q8")
+    ap.add_argument("--max-ffn-blocks", type=int, default=1)
+    ap.add_argument("--vlm-cache-ratio", type=float, default=0.25)
     ap.add_argument("--single-out", type=str, default="")
     args = ap.parse_args()
 
     if args.mode in ("baseline", "cpm_slack", "cpm_gpulock", "cpm_max_vram"):
         out_p = pathlib.Path(args.single_out) if args.single_out else (ROOT / "docs" / f"bench_mdtrans_{args.mode}_{args.docs}.json")
-        _run_single_mode(args.mode, args.docs, args.chunk_size, out_p)
+        _run_single_mode(args.mode, args.docs, args.chunk_size, out_p, args.precision, args.max_ffn_blocks, args.vlm_cache_ratio)
         return
 
     # Run baseline and cpm_slack in fresh isolated subprocesses for honest pynvml peak VRAM!

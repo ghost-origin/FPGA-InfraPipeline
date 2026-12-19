@@ -2,6 +2,7 @@ open_project -reset proj_q8_gemv
 set_top q8_gemv_accel
 add_files q8_gemv_accel.cpp
 add_files q8_gemv_accel.hpp
+add_files act_luts.hpp
 add_files -tb tb_q8_gemv.cpp
 
 open_solution -reset sol1

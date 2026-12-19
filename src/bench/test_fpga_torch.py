@@ -43,7 +43,7 @@ def main() -> None:
     results: dict = {"hw_ping": ping.__dict__}
 
     # 1. Bandwidth scaling on UniMERNet FFN shapes (768 -> 3072, 3072 -> 768)
-    print("\n=== [1] v3 WEIGHT-REUSE BATCHED GEMM SCALING (UniMERNet FFN 768->3072) ===")
+    print("\n=== [1] v4 WEIGHT-REUSE BATCHED GEMM SCALING (UniMERNet FFN 768->3072) ===")
     lin_fc1 = nn.Linear(768, 3072, bias=True).eval()
     q_fc1 = Q8Linear.from_linear(lin_fc1, device=dev)
     lin_fc2 = nn.Linear(3072, 768, bias=True).eval()
@@ -148,6 +148,34 @@ def main() -> None:
         "cos_sim": round(cs_ffn, 6),
     }
 
+    # 3b. v4 W4A8 FusedFFN (B=4 & B=16) + 10-trial Q8_0 / W4A8 reload stress test
+    if ping.hw_version >= 4:
+        w4_ffn = FusedFFN(f1, f2, device=dev, act="gelu", residual=False, precision="w4")
+        w4_rows = {}
+        for bt in (4, 16):
+            xb = torch.randn(bt, 768)
+            yb_ref = f2(F.gelu(f1(xb), approximate="tanh"))
+            _ = w4_ffn(xb)
+            dev.reset_telemetry()
+            iters = 20 if bt == 4 else 10
+            t0 = time.perf_counter()
+            yb = None
+            for _ in range(iters):
+                yb = w4_ffn(xb)
+            w_ms = (time.perf_counter() - t0) * 1000.0 / iters
+            b_ms = dev.telemetry.total_board_us / iters / 1000.0
+            cs_w4 = cos_sim(yb, yb_ref)
+            eq_bw = dev.telemetry.equiv_q8_reuse_bw_gbps
+            print(f"  W4A8 FusedFFN (B={bt:2d}): board={b_ms:.2f} ms, wall={w_ms:.2f} ms, equiv_Q8_BW={eq_bw:.2f} GB/s, cos={cs_w4:.6f}")
+            assert cs_w4 > 0.985, f"W4A8 FusedFFN B={bt} cos_sim too low: {cs_w4}"
+            w4_rows[f"b{bt}"] = {
+                "board_ms": round(b_ms, 3),
+                "wall_ms": round(w_ms, 3),
+                "equiv_q8_reuse_bw_gbps": round(eq_bw, 3),
+                "cos_sim": round(cs_w4, 6),
+            }
+        results["fused_ffn_w4a8"] = w4_rows
+
     # 4. Argmax hardware mode test (B=4)
     q_cls = Q8Linear(768, 4096, bias=False, device=dev, act="argmax")
     x_cls = torch.randn(4, 768)
@@ -162,6 +190,23 @@ def main() -> None:
     y_async = fut.wait()
     assert y_async.shape == (4, 768) and cpu_tmp.shape == (256, 256)
     print("  Async FutureTensor overlap: PASS")
+
+    # 5b. 10-trial Q8_0 / W4A8 reload stress test (runs after FutureTensor so _graph_id stays valid)
+    if ping.hw_version >= 4:
+        stress_q8, stress_w4 = [], []
+        for _trial in range(10):
+            dev.reset_pool()
+            q_tmp = Q8Linear.from_linear(f1, device=dev, act="gelu", precision="q8")
+            w_tmp = Q8Linear.from_linear(f1, device=dev, act="gelu", precision="w4")
+            ref_t = F.gelu(f1(x_f), approximate="tanh")
+            stress_q8.append(cos_sim(q_tmp(x_f), ref_t))
+            stress_w4.append(cos_sim(w_tmp(x_f), ref_t))
+        print(f"  10-trial reload stress: Q8 min_cos={min(stress_q8):.6f}, W4 min_cos={min(stress_w4):.6f}")
+        assert min(stress_q8) > 0.999 and min(stress_w4) > 0.985
+        results["reload_stress_10"] = {
+            "q8_min_cos": round(min(stress_q8), 6),
+            "w4_min_cos": round(min(stress_w4), 6),
+        }
 
     # 6. 20-step RL-style training loop with custom autograd + sync_weights()
     print("\n=== [3] 20-STEP RL POLICY TRAINING LOOP (FPGA FORWARD + AUTOGRAD BACKWARD) ===")
@@ -222,7 +267,8 @@ def main() -> None:
         "skipped_cma_budget": ro_rep.skipped_cma_budget + dec_rep.skipped_cma_budget,
     }
 
-    out_path = ROOT / "docs" / "bench_fpga_torch_unit.json"
+    out_name = "bench_fpga_torch_unit_v4.json" if ping.hw_version >= 4 else "bench_fpga_torch_unit.json"
+    out_path = ROOT / "docs" / out_name
     out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"\n[ALL TESTS PASSED] Saved -> {out_path}")
     dev.close()

@@ -97,6 +97,8 @@ add_files -norecurse $wrapper_file
 set_property top design_1_wrapper [current_fileset]
 update_compile_order -fileset sources_1
 
+set_property strategy Flow_AreaOptimized_high [get_runs synth_1]
+set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE ExploreArea [get_runs impl_1]
 launch_runs synth_1 -jobs 8
 wait_on_run synth_1
 if {[get_property PROGRESS [get_runs synth_1]] != "100%"} { error "Synthesis failed!" }

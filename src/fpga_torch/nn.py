@@ -22,6 +22,7 @@ class Q8Linear(nn.Module):
         trainable: bool = False,
         init_weight: torch.Tensor | None = None,
         init_bias: torch.Tensor | None = None,
+        precision: str = "q8",
     ) -> None:
         super().__init__()
         if device is None:
@@ -31,6 +32,7 @@ class Q8Linear(nn.Module):
         self.fpga_device = device
         self.act_mode = ACT_MAP[act]
         self.trainable = trainable
+        self.precision = precision
 
         if init_weight is not None:
             w_data = init_weight.detach().to(device="cpu", dtype=torch.float32).clone()
@@ -53,7 +55,7 @@ class Q8Linear(nn.Module):
             self.register_buffer("bias", None, persistent=False)
         self._has_bias = bias
 
-        hid, pad_in, pad_out, orig_out = self.fpga_device.load_weight(w_data, b_data)
+        hid, pad_in, pad_out, orig_out = self.fpga_device.load_weight(w_data, b_data, precision=self.precision)
         self.handle_id = hid
         self.pad_in = pad_in
         self.pad_out = pad_out
@@ -66,6 +68,7 @@ class Q8Linear(nn.Module):
         device: FpgaDevice,
         act: str | None = None,
         trainable: bool = False,
+        precision: str = "q8",
     ) -> "Q8Linear":
         return cls(
             in_features=lin.in_features,
@@ -76,13 +79,14 @@ class Q8Linear(nn.Module):
             trainable=trainable,
             init_weight=lin.weight,
             init_bias=lin.bias,
+            precision=precision,
         )
 
     def sync_weights(self) -> None:
         """Re-quantize updated Parameter weights back to the same FPGA CMA handle."""
         if not self.trainable:
             return
-        self.fpga_device.load_weight(self.weight, self.bias, handle_id=self.handle_id)
+        self.fpga_device.load_weight(self.weight, self.bias, handle_id=self.handle_id, precision=self.precision)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.trainable and torch.is_grad_enabled() and (
@@ -133,6 +137,7 @@ class FusedFFN(nn.Module):
         act: str = "gelu",
         residual: bool = False,
         fpga_max_batch: int | None = None,
+        precision: str = "q8",
     ) -> None:
         super().__init__()
         self.fpga_device = device
@@ -144,17 +149,23 @@ class FusedFFN(nn.Module):
         self.fc1_bias = fc1.bias is not None
         self.fc2_bias = fc2.bias is not None
         self.fpga_max_batch = fpga_max_batch
+        self.precision = precision
         self.fpga_calls = 0
         self.host_calls = 0
 
-        h1, pad_in1, _, _ = device.load_weight(fc1.weight, fc1.bias)
-        h2, _, _, orig_out2 = device.load_weight(fc2.weight, fc2.bias)
+        h1, pad_in1, _, _ = device.load_weight(fc1.weight, fc1.bias, precision=precision)
+        h2, _, _, orig_out2 = device.load_weight(fc2.weight, fc2.bias, precision=precision)
         self.pad_in = pad_in1
         self.orig_out = orig_out2
         self._ops = [
             (h1, self.act_mode, 1 if self.fc1_bias else 0, 0),
             (h2, ACT_LINEAR, 1 if self.fc2_bias else 0, 1 if self.residual else 0),
         ]
+        if device._hw_version == 0:
+            device.ping()
+        self._graph_id: int | None = (
+            device.register_graph(self._ops, self.pad_in) if device._hw_version >= 4 else None
+        )
         if fpga_max_batch is not None:
             self._host_fc1: nn.Linear | None = fc1
             self._host_fc2: nn.Linear | None = fc2
@@ -188,12 +199,15 @@ class FusedFFN(nn.Module):
             return out
 
         self.fpga_calls += 1
-        out_2d = self.fpga_device.exec_graph(
-            ops=self._ops,
-            x_2d=x_2d,
-            in_f_pad=self.pad_in,
-            final_out_f=self.out_features,
-        )
+        if self._graph_id is not None:
+            out_2d = self.fpga_device.exec_reg_graph(self._graph_id, x_2d, self.out_features)
+        else:
+            out_2d = self.fpga_device.exec_graph(
+                ops=self._ops,
+                x_2d=x_2d,
+                in_f_pad=self.pad_in,
+                final_out_f=self.out_features,
+            )
         out = out_2d.to(device=x.device, dtype=x.dtype)
         if len(orig_shape) > 2:
             out = out.reshape(*orig_shape[:-1], self.out_features)
@@ -209,6 +223,7 @@ class FusedMLP(nn.Module):
         device: FpgaDevice,
         hidden_act: str = "relu",
         final_act: str | None = None,
+        precision: str = "q8",
     ) -> None:
         super().__init__()
         if not layers:
@@ -216,29 +231,38 @@ class FusedMLP(nn.Module):
         self.fpga_device = device
         self.in_features = int(layers[0].in_features)
         self.out_features = int(layers[-1].out_features)
+        self.precision = precision
         h_act = ACT_MAP[hidden_act]
         f_act = ACT_MAP[final_act]
 
         self._ops: list[tuple[int, int, int, int]] = []
         self.pad_in = 0
         for idx, lin in enumerate(layers):
-            hid, pad_in, _, _ = device.load_weight(lin.weight, lin.bias)
+            hid, pad_in, _, _ = device.load_weight(lin.weight, lin.bias, precision=precision)
             if idx == 0:
                 self.pad_in = pad_in
             is_last = idx == len(layers) - 1
             self._ops.append(
                 (hid, f_act if is_last else h_act, 1 if lin.bias is not None else 0, 0)
             )
+        if device._hw_version == 0:
+            device.ping()
+        self._graph_id: int | None = (
+            device.register_graph(self._ops, self.pad_in) if device._hw_version >= 4 else None
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1])
-        out_2d = self.fpga_device.exec_graph(
-            ops=self._ops,
-            x_2d=x_2d,
-            in_f_pad=self.pad_in,
-            final_out_f=self.out_features,
-        )
+        if self._graph_id is not None:
+            out_2d = self.fpga_device.exec_reg_graph(self._graph_id, x_2d, self.out_features)
+        else:
+            out_2d = self.fpga_device.exec_graph(
+                ops=self._ops,
+                x_2d=x_2d,
+                in_f_pad=self.pad_in,
+                final_out_f=self.out_features,
+            )
         out = out_2d.to(device=x.device, dtype=x.dtype)
         if len(orig_shape) > 2:
             out = out.reshape(*orig_shape[:-1], self.out_features)

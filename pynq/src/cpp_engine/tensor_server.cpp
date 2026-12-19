@@ -13,7 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "fpga_gemv_driver.hpp"
 #include "gemv_backend.hpp"
@@ -58,7 +63,13 @@ static uint32_t us_since(Clock::time_point t0) {
     );
 }
 
-static constexpr uint32_t TFLAG_RX_FP16 = 0x2u;
+struct RegisteredGraph {
+    int in_f = 0;
+    bool need_res = false;
+    int max_dim = 0;
+    int final_out_f = 0;
+    std::vector<GraphOpDesc> ops;
+};
 
 static inline uint16_t f32_to_f16(float f) {
     uint32_t x;
@@ -127,27 +138,73 @@ static void untile_and_postprocess(
     const PackedMatrixPhy& meta,
     uint32_t act_mode,
     bool apply_bias,
+    bool hw_did_bias_act,
     const float* residual_tile,
     float* dst_row_major
 ) {
     const int out_f = meta.d;
+    if (hw_did_bias_act) {
+        if (tile_b == 1) {
+            if (!residual_tile) {
+                std::memcpy(dst_row_major, y_hw, static_cast<size_t>(out_f) * sizeof(float));
+            } else {
+                for (int r = 0; r < out_f; ++r) dst_row_major[r] = y_hw[r] + residual_tile[r];
+            }
+            return;
+        }
+#ifdef __ARM_NEON
+        if (tile_b == 4) {
+            const int vec_end = out_f & ~3;
+            #pragma omp parallel for schedule(static) if(out_f >= 2048)
+            for (int r = 0; r < vec_end; r += 4) {
+                float32x4x4_t v = vld4q_f32(y_hw + static_cast<size_t>(r) * 4);
+                for (int b = 0; b < 4; ++b) {
+                    float* dst = dst_row_major + static_cast<size_t>(b) * out_f + r;
+                    float32x4_t vb = v.val[b];
+                    if (residual_tile) {
+                        vb = vaddq_f32(vb, vld1q_f32(residual_tile + static_cast<size_t>(b) * out_f + r));
+                    }
+                    vst1q_f32(dst, vb);
+                }
+            }
+            for (int r = vec_end; r < out_f; ++r) {
+                const float* src = y_hw + static_cast<size_t>(r) * 4;
+                for (int b = 0; b < 4; ++b) {
+                    float val = src[b];
+                    if (residual_tile) val += residual_tile[static_cast<size_t>(b) * out_f + r];
+                    dst_row_major[static_cast<size_t>(b) * out_f + r] = val;
+                }
+            }
+            return;
+        }
+#endif
+        #pragma omp parallel for schedule(static) if(out_f >= 2048)
+        for (int r = 0; r < out_f; ++r) {
+            const float* src = y_hw + static_cast<size_t>(r) * tile_b;
+            for (int b = 0; b < tile_b; ++b) {
+                float val = src[b];
+                if (residual_tile) val += residual_tile[static_cast<size_t>(b) * out_f + r];
+                dst_row_major[static_cast<size_t>(b) * out_f + r] = val;
+            }
+        }
+        return;
+    }
+
     const bool use_b = apply_bias && meta.has_bias;
     const float* bptr = use_b ? meta.bias.data() : nullptr;
-
     if (tile_b == 1) {
-        float* out = dst_row_major;
+        #pragma omp parallel for schedule(static) if(out_f >= 1024)
         for (int r = 0; r < out_f; ++r) {
             float v = y_hw[r] + (use_b ? bptr[r] : 0.0f);
             if (act_mode == ACT_RELU && v < 0.0f) v = 0.0f;
             else if (act_mode == ACT_GELU) v = fast_gelu(v);
             else if (act_mode == ACT_SILU) v = fast_silu(v);
             if (residual_tile) v += residual_tile[r];
-            out[r] = v;
+            dst_row_major[r] = v;
         }
         return;
     }
-
-    // FPGA outputs [out_f, tile_b] across 4 contiguous row stripes -> transpose to [tile_b, out_f]
+    #pragma omp parallel for schedule(static) if(out_f >= 1024)
     for (int r = 0; r < out_f; ++r) {
         const float bv = use_b ? bptr[r] : 0.0f;
         const float* src = y_hw + static_cast<size_t>(r) * tile_b;
@@ -162,6 +219,123 @@ static void untile_and_postprocess(
     }
 }
 
+#ifdef USE_PYNQ_FPGA_CMA
+static bool send_exec_output(
+    int cfd,
+    Clock::time_point t0,
+    bool rx_fp16,
+    std::vector<uint8_t>& out_buf,
+    std::vector<uint16_t>& fp16_buf
+) {
+    if (rx_fp16) {
+        const size_t n_elems = out_buf.size() / sizeof(float);
+        const float* src_f = reinterpret_cast<const float*>(out_buf.data());
+        fp16_buf.resize(n_elems);
+        for (size_t k = 0; k < n_elems; ++k) fp16_buf[k] = f32_to_f16(src_f[k]);
+        const uint32_t send_bytes = static_cast<uint32_t>(n_elems * sizeof(uint16_t));
+        ExecResp resp{STATUS_OK, us_since(t0), send_bytes, 0};
+        return send_exact(cfd, &resp, sizeof(resp)) && send_exact(cfd, fp16_buf.data(), send_bytes);
+    }
+    ExecResp resp{STATUS_OK, us_since(t0), static_cast<uint32_t>(out_buf.size()), 0};
+    return send_exact(cfd, &resp, sizeof(resp)) && send_exact(cfd, out_buf.data(), out_buf.size());
+}
+
+static void run_graph_tiles(
+    FpgaGemvDriver& drv,
+    const std::vector<GraphOpDesc>& ops,
+    int in_f,
+    int final_out_f,
+    bool need_res,
+    int max_dim,
+    const uint8_t* x_all,
+    int batch_size,
+    float* final_dst,
+    std::vector<float>& cur_f32,
+    std::vector<float>& next_f32,
+    std::vector<float> res_f32[2],
+    std::vector<int8_t>& q_tmp,
+    std::vector<float>& s_tmp
+) {
+    const size_t num_ops = ops.size();
+    const size_t x_row_bytes = FpgaGemvDriver::packed_row_bytes(in_f);
+    cur_f32.resize(static_cast<size_t>(4) * max_dim);
+    next_f32.resize(static_cast<size_t>(4) * max_dim);
+    if (need_res) {
+        res_f32[0].resize(static_cast<size_t>(4) * in_f);
+        res_f32[1].resize(static_cast<size_t>(4) * in_f);
+    }
+    q_tmp.resize(max_dim);
+    s_tmp.resize(max_dim / 32);
+    int prev_slot = -1, prev_b0 = 0, prev_tb = 0;
+    const PackedMatrixPhy* prev_meta = nullptr;
+    bool prev_did = false, prev_apply_b = false, prev_res = false;
+    uint32_t prev_act = 0;
+    for (int b0 = 0, ti = 0; b0 < batch_size; b0 += 4, ++ti) {
+        const int slot = ti & 1;
+        const int tb = std::min(4, batch_size - b0);
+        const uint8_t* x_tile = x_all + static_cast<size_t>(b0) * x_row_bytes;
+        if (need_res) dequant_x_batch(x_tile, tb, in_f, res_f32[slot].data());
+        bool prev_out_q8 = false;
+        for (size_t i = 0; i < num_ops; ++i) {
+            const auto& op = ops[i];
+            const PackedMatrixPhy* m = drv.get_handle(op.handle_id);
+            const bool apply_b = (op.apply_bias != 0);
+            const bool hw_use_bias = apply_b && m->has_bias && m->phy_bias != 0u && m->d <= 5120;
+            const uint32_t hw_act = (op.act_mode == ACT_ARGMAX)
+                ? ACT_ARGMAX
+                : ((apply_b && m->has_bias && !hw_use_bias) ? ACT_LINEAR : op.act_mode);
+            const bool hw_did = (hw_act == op.act_mode) && (!apply_b || !m->has_bias || hw_use_bias);
+            const PackedMatrixPhy* m_next = (i + 1 < num_ops) ? drv.get_handle(ops[i + 1].handle_id) : nullptr;
+            const bool use_out_q8 = (i + 1 < num_ops) && hw_did && (op.residual_add == 0) &&
+                                    (op.act_mode != ACT_ARGMAX) && (m->d <= 5120) &&
+                                    ((m->d % 128) == 0) && (m_next->n == m->d);
+            if (i == 0) {
+                drv.stage_raw_x_slot(slot, x_tile, static_cast<size_t>(tb) * x_row_bytes);
+                const float* prev_y = (prev_slot >= 0) ? drv.wait_slot(prev_slot, nullptr) : nullptr;
+                drv.launch_slot(slot, *m, tb, static_cast<int>(hw_act), hw_use_bias, use_out_q8);
+                if (prev_y != nullptr) {
+                    const float* rptr = prev_res ? res_f32[prev_slot].data() : nullptr;
+                    untile_and_postprocess(prev_y, prev_tb, *prev_meta, prev_act, prev_apply_b,
+                                           prev_did, rptr, final_dst + static_cast<size_t>(prev_b0) * final_out_f);
+                }
+            } else {
+                if (!prev_out_q8) {
+                    for (int b = 0; b < tb; ++b) {
+                        quantize_vec_q8(cur_f32.data() + static_cast<size_t>(b) * m->n,
+                                        m->n, q_tmp.data(), s_tmp.data());
+                        drv.stage_input_x_slot(slot, q_tmp.data(), s_tmp.data(), m->n, b);
+                    }
+                }
+                drv.launch_slot(slot, *m, tb, static_cast<int>(hw_act), hw_use_bias, use_out_q8);
+            }
+            if (i + 1 < num_ops) {
+                if (use_out_q8) {
+                    drv.wait_slot_u64(slot);
+                    drv.stage_q8_output_to_x_slot(slot, slot, m->d, tb);
+                    prev_out_q8 = true;
+                } else {
+                    const float* y_hw = drv.wait_slot(slot, nullptr);
+                    const float* rptr = (op.residual_add == 1 && m->d == in_f) ? res_f32[slot].data() : nullptr;
+                    untile_and_postprocess(y_hw, tb, *m, op.act_mode, apply_b, hw_did, rptr, next_f32.data());
+                    std::swap(cur_f32, next_f32);
+                    prev_out_q8 = false;
+                }
+            } else {
+                prev_slot = slot; prev_b0 = b0; prev_tb = tb; prev_meta = m;
+                prev_did = hw_did; prev_apply_b = apply_b; prev_act = op.act_mode;
+                prev_res = (op.residual_add == 1 && m->d == in_f);
+            }
+        }
+    }
+    if (prev_slot >= 0) {
+        const float* prev_y = drv.wait_slot(prev_slot, nullptr);
+        const float* rptr = prev_res ? res_f32[prev_slot].data() : nullptr;
+        untile_and_postprocess(prev_y, prev_tb, *prev_meta, prev_act, prev_apply_b,
+                               prev_did, rptr, final_dst + static_cast<size_t>(prev_b0) * final_out_f);
+    }
+}
+#endif
+
 static void handle_client(int cfd) {
     int one = 1;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -174,9 +348,11 @@ static void handle_client(int cfd) {
     std::vector<uint16_t> fp16_buf;
     std::vector<float> cur_f32;
     std::vector<float> next_f32;
-    std::vector<float> res_f32;
+    std::vector<float> res_f32[2];
     std::vector<int8_t> q_tmp;
     std::vector<float> s_tmp;
+    std::vector<GraphOpDesc> ops_buf;
+    std::unordered_map<uint32_t, RegisteredGraph> graph_reg_;
 
     while (g_running) {
         TensorReqHeader hdr{};
@@ -191,7 +367,7 @@ static void handle_client(int cfd) {
         if (hdr.cmd == TCMD_PING) {
             PingResp resp{
                 STATUS_OK,
-                3u,
+                4u,
                 4u,
                 static_cast<uint32_t>(drv.handle_count()),
                 static_cast<uint32_t>(drv.cma_total_bytes() / 1024),
@@ -204,6 +380,7 @@ static void handle_client(int cfd) {
         if (hdr.cmd == TCMD_RESET_POOL) {
             auto t0 = Clock::now();
             drv.reset_pool();
+            graph_reg_.clear();
             StatusResp resp{
                 STATUS_OK,
                 static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
@@ -219,18 +396,19 @@ static void handle_client(int cfd) {
             uint32_t handle_id = hdr.arg0;
             int in_f = static_cast<int>(hdr.arg1);
             int out_f = static_cast<int>(hdr.arg2);
-            bool has_bias = (hdr.arg3 != 0);
+            bool has_bias = (hdr.arg3 & TFLAG_HAS_BIAS) != 0;
+            bool w4_mode = (hdr.arg3 & TFLAG_WEIGHT_W4) != 0;
             if (in_f <= 0 || out_f <= 0 || in_f > 5120 || (in_f % 32 != 0) || (out_f % 8 != 0)) {
                 StatusResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0};
                 send_exact(cfd, &resp, sizeof(resp));
                 return;
             }
-            size_t w_bytes = FpgaGemvDriver::packed_matrix_bytes(in_f, out_f);
+            size_t w_bytes = FpgaGemvDriver::packed_matrix_bytes_mode(in_f, out_f, w4_mode);
             size_t b_bytes = has_bias ? static_cast<size_t>(out_f) * sizeof(float) : 0;
             rx_buf.resize(w_bytes + b_bytes);
             if (!recv_exact(cfd, rx_buf.data(), w_bytes + b_bytes)) return;
             const float* bias_ptr = has_bias ? reinterpret_cast<const float*>(rx_buf.data() + w_bytes) : nullptr;
-            bool ok = drv.load_packed_handle(handle_id, in_f, out_f, rx_buf.data(), bias_ptr);
+            bool ok = drv.load_packed_handle(handle_id, in_f, out_f, rx_buf.data(), bias_ptr, w4_mode);
             StatusResp resp{
                 ok ? STATUS_OK : STATUS_ERR_OOM,
                 static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
@@ -259,49 +437,45 @@ static void handle_client(int cfd) {
             if (!recv_exact(cfd, rx_buf.data(), x_total_bytes)) return;
 
             auto t0 = Clock::now();
-            // Hardware ReLU (act_mode=1) only when no bias is added; otherwise apply bias then ReLU in NEON!
-            int hw_act = (act_mode == ACT_RELU && !(apply_bias && meta->has_bias))
-                             ? 1
-                             : ((act_mode == ACT_ARGMAX) ? 2 : 0);
+            const bool hw_use_bias = apply_bias && meta->has_bias && meta->phy_bias != 0u && meta->d <= 5120;
+            const uint32_t hw_act = (act_mode == ACT_ARGMAX)
+                ? ACT_ARGMAX
+                : ((apply_bias && meta->has_bias && !hw_use_bias) ? ACT_LINEAR : act_mode);
+            const bool hw_did = (hw_act == act_mode) && (!apply_bias || !meta->has_bias || hw_use_bias);
             if (act_mode == ACT_ARGMAX) {
                 out_buf.resize(static_cast<size_t>(batch_size) * sizeof(int32_t));
                 int32_t* idx_out = reinterpret_cast<int32_t*>(out_buf.data());
                 for (int b0 = 0; b0 < batch_size; b0 += 4) {
                     int tb = std::min(4, batch_size - b0);
-                    drv.stage_raw_x_batch(rx_buf.data() + static_cast<size_t>(b0) * x_row_bytes,
-                                          static_cast<size_t>(tb) * x_row_bytes);
-                    drv.launch_meta(*meta, tb, 2);
+                    drv.stage_raw_x_slot(0, rx_buf.data() + static_cast<size_t>(b0) * x_row_bytes,
+                                         static_cast<size_t>(tb) * x_row_bytes);
+                    drv.launch_slot(0, *meta, tb, ACT_ARGMAX, hw_use_bias, false);
                     drv.wait_argmax_batch(idx_out + b0, tb);
                 }
             } else {
                 out_buf.resize(static_cast<size_t>(batch_size) * meta->d * sizeof(float));
                 float* f_out = reinterpret_cast<float*>(out_buf.data());
-                for (int b0 = 0; b0 < batch_size; b0 += 4) {
+                int prev_slot = -1, prev_b0 = 0, prev_tb = 0;
+                for (int b0 = 0, ti = 0; b0 < batch_size; b0 += 4, ++ti) {
+                    int slot = ti & 1;
                     int tb = std::min(4, batch_size - b0);
-                    drv.stage_raw_x_batch(rx_buf.data() + static_cast<size_t>(b0) * x_row_bytes,
-                                          static_cast<size_t>(tb) * x_row_bytes);
-                    drv.launch_meta(*meta, tb, hw_act);
-                    const float* y_hw = drv.wait_done(nullptr);
-                    untile_and_postprocess(
-                        y_hw, tb, *meta, act_mode, apply_bias, nullptr,
-                        f_out + static_cast<size_t>(b0) * meta->d
-                    );
+                    drv.stage_raw_x_slot(slot, rx_buf.data() + static_cast<size_t>(b0) * x_row_bytes,
+                                         static_cast<size_t>(tb) * x_row_bytes);
+                    const float* prev_y = (prev_slot >= 0) ? drv.wait_slot(prev_slot, nullptr) : nullptr;
+                    drv.launch_slot(slot, *meta, tb, static_cast<int>(hw_act), hw_use_bias, false);
+                    if (prev_y != nullptr) {
+                        untile_and_postprocess(prev_y, prev_tb, *meta, act_mode, apply_bias, hw_did,
+                                               nullptr, f_out + static_cast<size_t>(prev_b0) * meta->d);
+                    }
+                    prev_slot = slot; prev_b0 = b0; prev_tb = tb;
+                }
+                if (prev_slot >= 0) {
+                    const float* prev_y = drv.wait_slot(prev_slot, nullptr);
+                    untile_and_postprocess(prev_y, prev_tb, *meta, act_mode, apply_bias, hw_did,
+                                           nullptr, f_out + static_cast<size_t>(prev_b0) * meta->d);
                 }
             }
-            if (rx_fp16 && act_mode != ACT_ARGMAX) {
-                const size_t n_elems = out_buf.size() / sizeof(float);
-                const float* src_f = reinterpret_cast<const float*>(out_buf.data());
-                fp16_buf.resize(n_elems);
-                for (size_t k = 0; k < n_elems; ++k) fp16_buf[k] = f32_to_f16(src_f[k]);
-                const uint32_t send_bytes = static_cast<uint32_t>(n_elems * sizeof(uint16_t));
-                ExecResp resp{STATUS_OK, us_since(t0), send_bytes, 0};
-                if (!send_exact(cfd, &resp, sizeof(resp))) return;
-                if (!send_exact(cfd, fp16_buf.data(), send_bytes)) return;
-            } else {
-                ExecResp resp{STATUS_OK, us_since(t0), static_cast<uint32_t>(out_buf.size()), 0};
-                if (!send_exact(cfd, &resp, sizeof(resp))) return;
-                if (!send_exact(cfd, out_buf.data(), out_buf.size())) return;
-            }
+            if (!send_exec_output(cfd, t0, rx_fp16 && act_mode != ACT_ARGMAX, out_buf, fp16_buf)) return;
             continue;
         }
 
@@ -315,83 +489,85 @@ static void handle_client(int cfd) {
                 send_exact(cfd, &resp, sizeof(resp));
                 return;
             }
-            std::vector<GraphOpDesc> ops(num_ops);
-            if (!recv_exact(cfd, ops.data(), static_cast<size_t>(num_ops) * sizeof(GraphOpDesc))) return;
-
-            size_t x_row_bytes = FpgaGemvDriver::packed_row_bytes(in_f);
-            size_t x_total_bytes = static_cast<size_t>(batch_size) * x_row_bytes;
+            ops_buf.resize(num_ops);
+            if (!recv_exact(cfd, ops_buf.data(), static_cast<size_t>(num_ops) * sizeof(GraphOpDesc))) return;
+            size_t x_total_bytes = static_cast<size_t>(batch_size) * FpgaGemvDriver::packed_row_bytes(in_f);
             rx_buf.resize(x_total_bytes);
             if (!recv_exact(cfd, rx_buf.data(), x_total_bytes)) return;
-
             bool need_res = false;
-            int max_dim = in_f;
-            int final_out_f = 0;
+            int max_dim = in_f, final_out_f = 0;
             for (uint32_t i = 0; i < num_ops; ++i) {
-                const PackedMatrixPhy* m = drv.get_handle(ops[i].handle_id);
+                const PackedMatrixPhy* m = drv.get_handle(ops_buf[i].handle_id);
                 if (!m) {
                     ExecResp resp{STATUS_ERR_BAD_HANDLE, 0, 0, 0};
                     send_exact(cfd, &resp, sizeof(resp));
                     return;
                 }
-                if (ops[i].residual_add == 1) need_res = true;
+                if (ops_buf[i].residual_add == 1) need_res = true;
                 max_dim = std::max(max_dim, std::max(m->n, m->d));
                 if (i + 1 == num_ops) final_out_f = m->d;
             }
 
             auto t0 = Clock::now();
             out_buf.resize(static_cast<size_t>(batch_size) * final_out_f * sizeof(float));
-            float* final_dst = reinterpret_cast<float*>(out_buf.data());
-            cur_f32.resize(static_cast<size_t>(4) * max_dim);
-            next_f32.resize(static_cast<size_t>(4) * max_dim);
-            if (need_res) res_f32.resize(static_cast<size_t>(4) * in_f);
-            q_tmp.resize(max_dim);
-            s_tmp.resize(max_dim / 32);
-
-            // Tile across batch dimension in groups of 4 so intermediate tensors stay hot in L2 cache!
-            for (int b0 = 0; b0 < batch_size; b0 += 4) {
-                int tb = std::min(4, batch_size - b0);
-                const uint8_t* x_tile = rx_buf.data() + static_cast<size_t>(b0) * x_row_bytes;
-                if (need_res) dequant_x_batch(x_tile, tb, in_f, res_f32.data());
-
-                for (uint32_t i = 0; i < num_ops; ++i) {
-                    const auto& op = ops[i];
-                    const PackedMatrixPhy* m = drv.get_handle(op.handle_id);
-                    if (i == 0) {
-                        drv.stage_raw_x_batch(x_tile, static_cast<size_t>(tb) * x_row_bytes);
-                    } else {
-                        for (int b = 0; b < tb; ++b) {
-                            quantize_vec_q8(cur_f32.data() + static_cast<size_t>(b) * m->n,
-                                            m->n, q_tmp.data(), s_tmp.data());
-                            drv.stage_input_x(q_tmp.data(), s_tmp.data(), m->n, b);
-                        }
-                    }
-                    int hw_act = (op.act_mode == ACT_RELU && !(op.apply_bias != 0 && m->has_bias)) ? 1 : 0;
-                    drv.launch_meta(*m, tb, hw_act);
-                    const float* y_hw = drv.wait_done(nullptr);
-                    float* dst_tile = (i + 1 == num_ops)
-                        ? (final_dst + static_cast<size_t>(b0) * final_out_f)
-                        : next_f32.data();
-                    const float* rptr = (op.residual_add == 1 && m->d == in_f) ? res_f32.data() : nullptr;
-                    untile_and_postprocess(y_hw, tb, *m, op.act_mode, op.apply_bias != 0, rptr, dst_tile);
-                    if (i + 1 < num_ops) {
-                        std::swap(cur_f32, next_f32);
-                    }
+            run_graph_tiles(drv, ops_buf, in_f, final_out_f, need_res, max_dim, rx_buf.data(),
+                            batch_size, reinterpret_cast<float*>(out_buf.data()),
+                            cur_f32, next_f32, res_f32, q_tmp, s_tmp);
+            if (!send_exec_output(cfd, t0, rx_fp16, out_buf, fp16_buf)) return;
+            continue;
+        }
+        if (hdr.cmd == TCMD_REGISTER_GRAPH) {
+            auto t0 = Clock::now();
+            uint32_t gid = hdr.arg0, num_ops = hdr.arg1;
+            int in_f = static_cast<int>(hdr.arg2);
+            if (gid == 0 || num_ops == 0 || in_f <= 0 || (in_f % 32 != 0)) {
+                StatusResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            RegisteredGraph rg{};
+            rg.in_f = in_f;
+            rg.max_dim = in_f;
+            rg.ops.resize(num_ops);
+            if (!recv_exact(cfd, rg.ops.data(), static_cast<size_t>(num_ops) * sizeof(GraphOpDesc))) return;
+            for (uint32_t i = 0; i < num_ops; ++i) {
+                const PackedMatrixPhy* m = drv.get_handle(rg.ops[i].handle_id);
+                if (!m) {
+                    StatusResp resp{STATUS_ERR_BAD_HANDLE, 0, 0, 0};
+                    send_exact(cfd, &resp, sizeof(resp));
+                    return;
                 }
+                if (rg.ops[i].residual_add == 1) rg.need_res = true;
+                rg.max_dim = std::max(rg.max_dim, std::max(m->n, m->d));
+                if (i + 1 == num_ops) rg.final_out_f = m->d;
             }
-            if (rx_fp16) {
-                const size_t n_elems = out_buf.size() / sizeof(float);
-                const float* src_f = reinterpret_cast<const float*>(out_buf.data());
-                fp16_buf.resize(n_elems);
-                for (size_t k = 0; k < n_elems; ++k) fp16_buf[k] = f32_to_f16(src_f[k]);
-                const uint32_t send_bytes = static_cast<uint32_t>(n_elems * sizeof(uint16_t));
-                ExecResp resp{STATUS_OK, us_since(t0), send_bytes, 0};
-                if (!send_exact(cfd, &resp, sizeof(resp))) return;
-                if (!send_exact(cfd, fp16_buf.data(), send_bytes)) return;
-            } else {
-                ExecResp resp{STATUS_OK, us_since(t0), static_cast<uint32_t>(out_buf.size()), 0};
-                if (!send_exact(cfd, &resp, sizeof(resp))) return;
-                if (!send_exact(cfd, out_buf.data(), out_buf.size())) return;
+            graph_reg_[gid] = std::move(rg);
+            StatusResp resp{STATUS_OK, static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
+                            static_cast<uint32_t>(drv.handle_count()), us_since(t0)};
+            if (!send_exact(cfd, &resp, sizeof(resp))) return;
+            continue;
+        }
+
+        if (hdr.cmd == TCMD_EXEC_REG_GRAPH) {
+            uint32_t gid = hdr.arg0;
+            int batch_size = static_cast<int>(hdr.arg1);
+            bool rx_fp16 = (hdr.arg3 & TFLAG_RX_FP16) != 0;
+            auto it = graph_reg_.find(gid);
+            if (it == graph_reg_.end() || batch_size <= 0) {
+                ExecResp resp{STATUS_ERR_BAD_HANDLE, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
             }
+            const RegisteredGraph& rg = it->second;
+            size_t x_total_bytes = static_cast<size_t>(batch_size) * FpgaGemvDriver::packed_row_bytes(rg.in_f);
+            rx_buf.resize(x_total_bytes);
+            if (!recv_exact(cfd, rx_buf.data(), x_total_bytes)) return;
+            auto t0 = Clock::now();
+            out_buf.resize(static_cast<size_t>(batch_size) * rg.final_out_f * sizeof(float));
+            run_graph_tiles(drv, rg.ops, rg.in_f, rg.final_out_f, rg.need_res, rg.max_dim,
+                            rx_buf.data(), batch_size, reinterpret_cast<float*>(out_buf.data()),
+                            cur_f32, next_f32, res_f32, q_tmp, s_tmp);
+            if (!send_exec_output(cfd, t0, rx_fp16, out_buf, fp16_buf)) return;
             continue;
         }
 #endif
@@ -403,7 +579,7 @@ static void handle_client(int cfd) {
 
 int main(int argc, char** argv) {
     int port = 5001;
-    size_t cma_mb = 104;
+    size_t cma_mb = 100;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
@@ -413,7 +589,7 @@ int main(int argc, char** argv) {
 #ifdef USE_PYNQ_FPGA_CMA
     auto& drv = FpgaGemvDriver::instance();
     if (!drv.init(cma_mb * 1024u * 1024u, 50008, 4)) {
-        std::fprintf(stderr, "[ERROR] Failed to initialize FPGA v3 CMA arena (%zu MB)\n", cma_mb);
+        std::fprintf(stderr, "[ERROR] Failed to initialize FPGA v4 CMA arena (%zu MB)\n", cma_mb);
         return 1;
     }
 #else
@@ -445,7 +621,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_listen_fd = sfd;
-    std::printf("[LISTEN] PYNQ-Z2 Tensor Server v3 listening on 0.0.0.0:%d (arena=%zu MB)\n", port, cma_mb);
+    std::printf("[LISTEN] PYNQ-Z2 Tensor Server v4 listening on 0.0.0.0:%d (arena=%zu MB)\n", port, cma_mb);
     std::fflush(stdout);
 
     while (g_running) {
