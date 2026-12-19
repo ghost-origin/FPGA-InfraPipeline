@@ -1,6 +1,6 @@
 """External PyTorch accelerator library targeting PYNQ-Z2 v5 Q8_0/W4A8 + compact subgraphs."""
 
-from . import functional, nn
+from . import functional, nn, pipeline
 from .autograd import FpgaLinearAutograd
 from .client import DeviceTelemetry, FpgaDevice, FutureTensor, PingInfo
 from .exceptions import (
@@ -33,15 +33,18 @@ from .quant import (
     q8_row_words,
     w4_row_words,
 )
-from .rl import AsyncAnchorRunner
+from .rl import AsyncAnchorRunner, FrozenAnchorCache, extract_tensor_dict
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
     "functional",
     "nn",
+    "pipeline",
     "AsyncAnchorRunner",
+    "FrozenAnchorCache",
+    "extract_tensor_dict",
     "CompactSubgraph",
     "DeviceTelemetry",
     "FpgaConfigError",

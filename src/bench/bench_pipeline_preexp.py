@@ -477,8 +477,8 @@ def _run_preexp4_ppo_parity(model_cpu: nn.Module, eps: list[dict[str, Any]]) -> 
     anchor_gpu = copy.deepcopy(model_cpu).to(cuda).eval()
     for p in anchor_gpu.parameters():
         p.requires_grad_(False)
-    cache_fp32 = FrozenAnchorCache(t_roll, nw)
-    cache_fpga = FrozenAnchorCache(t_roll, nw)
+    cache_fp32 = FrozenAnchorCache(t_roll, nw, keys=ANCHOR_SCALAR_KEYS)
+    cache_fpga = FrozenAnchorCache(t_roll, nw, keys=ANCHOR_SCALAR_KEYS)
     with torch.no_grad():
         hg = torch.zeros((1, nw, 64), device=cuda)
         for t in range(t_roll):
@@ -663,7 +663,7 @@ def _run_one_e2e_ppo_arm(
             pol_dev = cpu if mirror is not None else cuda
             anc_mod = copy.deepcopy(model_cpu).to(cpu).eval() if (use_fast_host and fpga_runner is None) else anchor_gpu
             buf, flat_obs = _new_ppo_buf(t_roll, nw), FlatRolloutBuffer(t_roll, nw)
-            cached_bc = FrozenAnchorCache(t_roll, nw) if bc_mode in ("cached_rollout_fp32", "cached_rollout_fpga") else None
+            cached_bc = FrozenAnchorCache(t_roll, nw, keys=ANCHOR_SCALAR_KEYS) if bc_mode in ("cached_rollout_fp32", "cached_rollout_fpga") else None
             roll_obs: list[list[dict[str, np.ndarray]]] = [[{} for _ in range(nw)] for _ in range(t_roll)]
             h_tw = np.zeros((t_roll, 1, nw, 64), dtype=np.float32)
             h_bc_tw = np.zeros((t_roll, 1, nw, 64), dtype=np.float32)

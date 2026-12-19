@@ -5,65 +5,20 @@ import math
 from typing import Any
 
 import numpy as np
-import psutil
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Beta, kl_divergence
 
-
-def sample_pool_rss_mib(worker_pids: list[int] | tuple[int, ...]) -> float:
-    """Sum resident set size in MiB across the main process and worker PIDs."""
-    total_bytes = 0
-    try:
-        total_bytes += psutil.Process().memory_info().rss
-    except psutil.Error:
-        pass
-    for pid in worker_pids:
-        try:
-            total_bytes += psutil.Process(int(pid)).memory_info().rss
-        except psutil.Error:
-            pass
-    return float(total_bytes) / (1024.0 * 1024.0)
-
-
-class FlatRolloutBuffer:
-    """Pre-allocated contiguous [T, W, ...] buffer with O(1) chunk view assembly."""
-
-    def __init__(self, t_roll: int, num_workers: int) -> None:
-        self.t_roll = int(t_roll)
-        self.num_workers = int(num_workers)
-        self.data: dict[str, np.ndarray] = {}
-
-    def ensure_keys(self, sample: dict[str, np.ndarray]) -> None:
-        if self.data:
-            return
-        for k, v in sample.items():
-            arr = np.asarray(v)
-            self.data[k] = np.empty((self.t_roll, self.num_workers, *arr.shape), dtype=arr.dtype)
-
-    def write_step(self, t: int, w: int, sdict: dict[str, np.ndarray]) -> None:
-        if not self.data:
-            self.ensure_keys(sdict)
-        for k, v in sdict.items():
-            self.data[k][t, w] = v
-
-    def write_batch_step(self, t: int, sdicts: list[dict[str, np.ndarray]]) -> None:
-        for w, sd in enumerate(sdicts):
-            self.write_step(t, w, sd)
-
-    def to_chunk_tensors(self, chunk_len: int, device: torch.device) -> dict[str, torch.Tensor]:
-        assert self.t_roll % chunk_len == 0
-        n_cpw = self.t_roll // chunk_len
-        n_tot = self.num_workers * n_cpw
-        out: dict[str, torch.Tensor] = {}
-        for k, arr in self.data.items():
-            # [T, W, ...] -> [W, T, ...] -> [W * n_cpw, chunk_len, ...]
-            tw_swapped = np.swapaxes(arr, 0, 1)
-            flat_np = np.ascontiguousarray(tw_swapped).reshape((n_tot, chunk_len, *arr.shape[2:]))
-            t = torch.from_numpy(flat_np)
-            out[k] = t.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else t.to(device)
-        return out
+from fpga_torch import FrozenAnchorCache, extract_tensor_dict
+from fpga_torch.pipeline import (
+    CpuMirrorPolicySync,
+    DeferredResetScheduler,
+    DualStreamPinnedPrefetcher,
+    FlatRolloutBuffer,
+    pack_tw_array,
+    sample_pool_rss_mib,
+)
 
 ANCHOR_SCALAR_KEYS = (
     "maze_logits",
@@ -79,135 +34,9 @@ def extract_bc_anchor_scalars(
     out_dict: dict[str, torch.Tensor], keys: tuple[str, ...] = ANCHOR_SCALAR_KEYS
 ) -> dict[str, np.ndarray]:
     """Extract compact scalar anchor outputs for the specified tensor keys."""
-    return {k: out_dict[k].detach().float().cpu().numpy() for k in keys}
+    return extract_tensor_dict(out_dict, keys)
 
 
-class FrozenAnchorCache:
-    """Domain-agnostic cache for frozen anchor outputs across learner epochs."""
-
-    def __init__(self, t_roll: int, num_workers: int, keys: tuple[str, ...] | None = None) -> None:
-        self.t_roll = int(t_roll)
-        self.num_workers = int(num_workers)
-        self.keys = tuple(keys) if keys is not None else ANCHOR_SCALAR_KEYS
-        self.buf: dict[str, np.ndarray] = {}
-
-    def write_batch_step(self, t: int, out_dict: dict[str, torch.Tensor]) -> None:
-        vals = extract_bc_anchor_scalars(out_dict, self.keys)
-        if not self.buf:
-            for k, v in vals.items():
-                self.buf[k] = np.empty((self.t_roll, self.num_workers, *v.shape[1:]), dtype=np.float32)
-        for k, v in vals.items():
-            self.buf[k][t] = v
-
-    def write_worker_step(self, t: int, w: int, out_dict: dict[str, torch.Tensor], bi: int = 0) -> None:
-        vals = extract_bc_anchor_scalars(out_dict, self.keys)
-        if not self.buf:
-            for k, v in vals.items():
-                self.buf[k] = np.empty((self.t_roll, self.num_workers, *v.shape[1:]), dtype=np.float32)
-        for k, v in vals.items():
-            self.buf[k][t, w] = v[bi]
-
-    def to_chunk_tensors(self, chunk_len: int, device: torch.device) -> dict[str, torch.Tensor]:
-        n_cpw = self.t_roll // chunk_len
-        n_tot = self.num_workers * n_cpw
-        out: dict[str, torch.Tensor] = {}
-        for k, arr in self.buf.items():
-            flat = np.ascontiguousarray(np.swapaxes(arr, 0, 1)).reshape((n_tot, chunk_len, *arr.shape[2:]))
-            t = torch.from_numpy(flat)
-            out[k] = t.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else t.to(device)
-        return out
-
-
-class CpuMirrorPolicySync:
-    """Shadow CPU rollout mirror with one-shot parameter copy from GPU learner."""
-
-    def __init__(self, cpu_model: nn.Module) -> None:
-        self.cpu_model = cpu_model.eval()
-        for p in self.cpu_model.parameters():
-            p.requires_grad_(False)
-
-    @torch.no_grad()
-    def sync_from(self, gpu_model: nn.Module) -> None:
-        for p_dst, p_src in zip(self.cpu_model.parameters(), gpu_model.parameters()):
-            p_dst.copy_(p_src, non_blocking=False)
-        for b_dst, b_src in zip(self.cpu_model.buffers(), gpu_model.buffers()):
-            b_dst.copy_(b_src, non_blocking=False)
-
-
-class DualStreamPinnedPrefetcher:
-    """Double-buffered pinned staging + CUDA H2D stream prefetcher."""
-
-    def __init__(
-        self,
-        obs_cpu: dict[str, torch.Tensor],
-        tgt_cpu: dict[str, torch.Tensor],
-        lengths: np.ndarray,
-        device: torch.device,
-        max_batch: int = 48,
-    ) -> None:
-        self.device = device
-        self.lengths = lengths
-        self.obs_cpu = obs_cpu
-        self.tgt_cpu = tgt_cpu
-        self.pin = device.type == "cuda"
-        self.stream = torch.cuda.Stream(device=device) if self.pin else None
-        self.max_batch = int(max_batch)
-        self._buf_idx = 0
-        self._stage_obs: list[dict[str, torch.Tensor]] = []
-        self._stage_tgt: list[dict[str, torch.Tensor]] = []
-        self._events: list[torch.cuda.Event] = []
-        if self.pin:
-            for _ in range(2):
-                self._stage_obs.append({k: torch.empty((self.max_batch, *v.shape[1:]), dtype=v.dtype, pin_memory=True) for k, v in obs_cpu.items()})
-                self._stage_tgt.append({k: torch.empty((self.max_batch, *v.shape[1:]), dtype=v.dtype, pin_memory=True) for k, v in tgt_cpu.items()})
-                self._events.append(torch.cuda.Event())
-
-    def host_pinned_mib(self) -> float:
-        tot = 0
-        for d in (*self._stage_obs, *self._stage_tgt):
-            for t in d.values():
-                tot += t.numel() * t.element_size()
-        return float(tot) / (1024.0 * 1024.0)
-
-    def _stage_batch(self, idx_np: np.ndarray, slot: int) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-        bsz = len(idx_np)
-        t_max = int(self.lengths[idx_np].max())
-        idx_t = torch.as_tensor(idx_np, dtype=torch.long)
-        if self.stream is not None:
-            self._events[slot].synchronize()
-            so, st = self._stage_obs[slot], self._stage_tgt[slot]
-            for k, v in self.obs_cpu.items():
-                torch.index_select(v[:, :t_max], 0, idx_t, out=so[k][:bsz, :t_max])
-            for k, v in self.tgt_cpu.items():
-                torch.index_select(v[:, :t_max], 0, idx_t, out=st[k][:bsz, :t_max])
-            with torch.cuda.stream(self.stream):
-                obs_b = {k: so[k][:bsz, :t_max].to(self.device, non_blocking=True) for k in so}
-                tgt_b = {k: st[k][:bsz, :t_max].to(self.device, non_blocking=True) for k in st}
-                self._events[slot].record(self.stream)
-            return obs_b, tgt_b
-        obs_b = {k: v.index_select(0, idx_t)[:, :t_max].to(self.device) for k, v in self.obs_cpu.items()}
-        tgt_b = {k: v.index_select(0, idx_t)[:, :t_max].to(self.device) for k, v in self.tgt_cpu.items()}
-        return obs_b, tgt_b
-
-    def iter_batches(self, perm: np.ndarray, batch_size: int):
-        batches = [perm[st : st + batch_size] for st in range(0, len(perm), batch_size)]
-        if not batches:
-            return
-        cur = self._stage_batch(batches[0], 0)
-        try:
-            for i in range(len(batches)):
-                if self.stream is not None:
-                    cs = torch.cuda.current_stream(self.device)
-                    cs.wait_stream(self.stream)
-                    for d in cur:
-                        for t in d.values():
-                            t.record_stream(cs)
-                nxt = self._stage_batch(batches[i + 1], (i + 1) & 1) if i + 1 < len(batches) else None
-                yield cur
-                cur = nxt
-        finally:
-            if self.stream is not None:
-                torch.cuda.current_stream(self.device).wait_stream(self.stream)
 
 
 def _update_stage1_dynamic_fields(
@@ -443,9 +272,8 @@ def fast_build_step_dict_batched(
 
 
 def _pack_flat_tw(arr: np.ndarray, n_tot: int, chunk_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    flat = np.ascontiguousarray(np.swapaxes(arr, 0, 1)).reshape((n_tot, chunk_len, *arr.shape[2:]))
-    t = torch.from_numpy(flat)
-    return t.pin_memory().to(device, non_blocking=True, dtype=dtype) if device.type == "cuda" else t.to(device, dtype=dtype)
+    _ = n_tot
+    return pack_tw_array(arr, chunk_len, device, dtype=dtype)
 
 
 def ppo_update_chunks_fast(

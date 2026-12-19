@@ -4,13 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fpga-torch"
-version = "0.6.1"
-description = "External PyTorch accelerator library targeting PYNQ-Z2 v5 Q8_0/W4A8 + compact subgraphs"
+version = "0.7.0"
+description = "External PyTorch accelerator and modular RL/inference pipeline library targeting PYNQ-Z2 v5"
 requires-python = ">=3.9"
 dependencies = [
     "numpy",
     "torch",
 ]
+
+[project.optional-dependencies]
+monitor = ["psutil"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

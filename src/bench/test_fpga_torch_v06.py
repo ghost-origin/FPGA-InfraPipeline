@@ -50,7 +50,7 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
 
 def main() -> None:
     torch.manual_seed(2026)
-    assert fpga_torch.__version__ == "0.6.1"
+    assert fpga_torch.__version__ == "0.7.0"
     with FpgaDevice("192.168.2.99", 5001, rx_fp16=True) as dev:
         dev.reset_pool()
         print("=== [1] FpgaLayerNorm & functional ===")
@@ -151,7 +151,7 @@ def main() -> None:
         assert r_fi.tripped and r_fi.fallback_count == 1
         assert float((seq(xs) - y_r).abs().max().item()) == 0.0
     print("  PASS: CompactSubgraph & AsyncAnchorRunner fallback max_diff=0.0")
-    print("[ALL fpga_torch 0.6.1 TESTS PASSED]")
+    print("[ALL fpga_torch 0.7.0 TESTS PASSED]")
 
 
 if __name__ == "__main__":

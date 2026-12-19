@@ -40,8 +40,9 @@ from bench_pipeline_preexp import (
 )
 from fpga_torch import AsyncAnchorRunner, FpgaDevice, offload_ccpn_anchor
 from preexp_fast_ops import (
-    CpuMirrorPolicySync, DualStreamPinnedPrefetcher, FlatRolloutBuffer, FrozenAnchorCache,
-    fast_build_step_dict_batched, ppo_update_chunks_fast, sample_pool_rss_mib,
+    ANCHOR_SCALAR_KEYS, CpuMirrorPolicySync, DeferredResetScheduler, DualStreamPinnedPrefetcher,
+    FlatRolloutBuffer, FrozenAnchorCache, fast_build_step_dict_batched, ppo_update_chunks_fast,
+    sample_pool_rss_mib,
 )
 from workv5_b1.env.parallel_env_pool import ZeroTorchParallelEnvPool
 from workv5_b1.learning.belief_bridge import UnifiedCCPNBeliefSlot
@@ -119,7 +120,7 @@ def _check_b_q2(model_cpu: nn.Module, eps: list[dict[str, Any]]) -> dict[str, An
     anchor_gpu = copy.deepcopy(model_cpu).to(cuda).eval()
     for p in anchor_gpu.parameters():
         p.requires_grad_(False)
-    cache_fp32 = FrozenAnchorCache(t_roll, nw)
+    cache_fp32 = FrozenAnchorCache(t_roll, nw, keys=ANCHOR_SCALAR_KEYS)
     with torch.no_grad():
         hg = torch.zeros((1, nw, 64), device=cuda)
         for t in range(t_roll):
@@ -251,19 +252,17 @@ def _run_isolated_arm(arm_name: str, n_iters: int = 3, t_roll: int = 32, nw: int
             zt_ok = all(not x["torch_loaded"] for x in pool.verify_workers_zero_torch())
             pids = pool.worker_pids()
             peak_rss = sample_pool_rss_mib(pids)
-            pending_reset = False
+            reset_sched = DeferredResetScheduler(pool)
             cur_obs, cur_info = pool.reset_batch([cfgs[i % len(cfgs)] for i in range(nw)], modes=["full"] * nw)
             for wi in range(nw):
                 slots[wi].reset(cur_obs[wi])
             for it in range(n_iters):
-                if pending_reset:
+                if reset_sched.has_pending:
                     tr0 = time.perf_counter()
-                    cur_obs, cur_info = [None] * nw, [None] * nw
-                    for wi, (ro, ri) in pool.wait_ready(list(range(nw))):
-                        cur_obs[wi], cur_info[wi] = ro, ri
+                    cur_obs, cur_info = reset_sched.collect_resets()
                     for wi in range(nw):
                         slots[wi].reset(cur_obs[wi]); l1_caches[wi] = None; ep_ids[wi] = next_ep; next_ep += 1
-                    t_rst += time.perf_counter() - tr0; pending_reset = False
+                    t_rst += time.perf_counter() - tr0
                 elif it > 0:
                     tr0 = time.perf_counter()
                     cur_obs, cur_info = pool.reset_batch([cfgs[(it * nw + i) % len(cfgs)] for i in range(nw)], modes=["full"] * nw)
@@ -275,7 +274,7 @@ def _run_isolated_arm(arm_name: str, n_iters: int = 3, t_roll: int = 32, nw: int
                 pol_mod = mirror.cpu_model if mirror is not None else model_gpu.eval()
                 pol_dev = cpu if mirror is not None else cuda
                 buf, flat_obs = _new_ppo_buf(t_roll, nw), FlatRolloutBuffer(t_roll, nw)
-                cached_bc = FrozenAnchorCache(t_roll, nw) if bc_mode == "cached_rollout_fp32" else None
+                cached_bc = FrozenAnchorCache(t_roll, nw, keys=ANCHOR_SCALAR_KEYS) if bc_mode == "cached_rollout_fp32" else None
                 roll_obs: list[list[dict[str, np.ndarray]]] = [[{} for _ in range(nw)] for _ in range(t_roll)]
                 h_tw = np.zeros((t_roll, 1, nw, 64), dtype=np.float32)
                 h_bc_tw = np.zeros((t_roll, 1, nw, 64), dtype=np.float32)
@@ -407,27 +406,33 @@ def _run_isolated_arm(arm_name: str, n_iters: int = 3, t_roll: int = 32, nw: int
                             _dispatch(need)
                 peak_rss = max(peak_rss, sample_pool_rss_mib(pids))
                 if defer_reset and it + 1 < n_iters:
-                    for w in range(nw):
-                        pool.send_reset(w, cfgs[((it + 1) * nw + w) % len(cfgs)], mode="full")
-                    pending_reset = True
+                    reset_sched.schedule_next_wave(
+                        [cfgs[((it + 1) * nw + w) % len(cfgs)] for w in range(nw)],
+                        worker_states=in_flight,
+                        modes=["full"] * nw,
+                    )
                 zeros = np.zeros(nw, dtype=np.float32)
                 buf["adv_rew"], buf["ret_rew"] = _compute_gae(buf["rew"], buf["val_r"], buf["done"], zeros)
                 buf["adv_cs"], buf["ret_cs"] = _compute_gae(buf["cs"], buf["val_cs"], buf["done"], zeros)
                 buf["adv_cf"], buf["ret_cf"] = _compute_gae(buf["cf"], buf["val_cf"], buf["done"], zeros)
                 tpu0 = time.perf_counter()
+                upd_bc_mode, upd_cached_bc = bc_mode, cached_bc
                 if use_async_fpga:
+                    arm3_cache = FrozenAnchorCache(t_roll, nw, keys=ANCHOR_SCALAR_KEYS)
                     with torch.no_grad():
                         hg_bc = torch.zeros((1, nw, 64), device=cuda)
                         for t in range(t_roll):
                             dm = torch.from_numpy(buf["ep_start"][t]).to(cuda).unsqueeze(0)
                             hg_bc = torch.where(dm.unsqueeze(-1), torch.zeros_like(hg_bc), hg_bc)
                             h_bc_tw[t] = hg_bc.cpu().numpy()
-                            _, hg_bc, _ = anchor_gpu.forward_structured(stack_step_dicts(roll_obs[t], cuda), hg_bc, use_wealth_barrier=False, use_bf16=False)
+                            og_bc, hg_bc, _ = anchor_gpu.forward_structured(stack_step_dicts(roll_obs[t], cuda), hg_bc, use_wealth_barrier=False, use_bf16=False)
+                            arm3_cache.write_batch_step(t, og_bc)
+                    upd_bc_mode, upd_cached_bc = "cached_rollout_fp32", arm3_cache
                 if not use_fast:
                     rh, rhb = [torch.from_numpy(h_tw[t]) for t in range(t_roll)], [torch.from_numpy(h_bc_tw[t]) for t in range(t_roll)]
                     um = _ppo_update_chunks(model_gpu.train(), anchor_gpu, opt, roll_obs, rh, rhb, buf, chunk_len=16, ppo_epochs=6, clip_eps=0.20, ent_coef=0.005, kl_bc_coef=0.04, use_wealth_barrier=True, wealth_barrier_scale=0.5, lam_safety=0.25, lam_false=0.25, critic_only=False, target_kl=0.03, shuffle_seed=2026 + it, device=cuda)
                 else:
-                    um = ppo_update_chunks_fast(model_gpu.train(), anchor_gpu, opt, flat_obs, h_tw, h_bc_tw, buf, chunk_len=16, ppo_epochs=6, device=cuda, bc_mode=bc_mode, cached_bc=cached_bc, use_wealth_barrier=True, wealth_barrier_scale=0.5, lam_safety=0.25, lam_false=0.25, target_kl=0.03, shuffle_seed=2026 + it)
+                    um = ppo_update_chunks_fast(model_gpu.train(), anchor_gpu, opt, flat_obs, h_tw, h_bc_tw, buf, chunk_len=16, ppo_epochs=6, device=cuda, bc_mode=upd_bc_mode, cached_bc=upd_cached_bc, use_wealth_barrier=True, wealth_barrier_scale=0.5, lam_safety=0.25, lam_false=0.25, target_kl=0.03, shuffle_seed=2026 + it)
                 torch.cuda.synchronize()
                 t_upd += time.perf_counter() - tpu0
                 kl_last = float(um["kl_bc"])
