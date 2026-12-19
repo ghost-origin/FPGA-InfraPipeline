@@ -20,6 +20,7 @@ from .client import (
     FpgaDevice,
     FutureTensor,
     resolve_act_mode,
+    resolve_exec_mode,
     validate_precision,
 )
 from .exceptions import FpgaConfigError, FpgaInvalidHandleError, FpgaShapeError
@@ -410,8 +411,10 @@ class CompactSubgraph(nn.Module):
         in_features: int,
         out_features: int,
         tx_fp16: bool = False,
+        exec_mode: str = "auto",
     ) -> None:
         super().__init__()
+        resolve_exec_mode(exec_mode)
         if device.hw_version == 0:
             device.ping()
         if device.hw_version < 5:
@@ -423,6 +426,7 @@ class CompactSubgraph(nn.Module):
         self.out_features = int(out_features)
         self.num_ops = len(ops)
         self.tx_fp16 = bool(tx_fp16)
+        self.exec_mode = exec_mode
         self._ops = list(ops)
         self._graph_id = device.register_compact_graph(self._ops, self.in_features, self.out_features)
         self._pool_epoch = device.pool_epoch
@@ -434,6 +438,7 @@ class CompactSubgraph(nn.Module):
         device: FpgaDevice,
         residual: bool = False,
         tx_fp16: bool = False,
+        exec_mode: str = "auto",
     ) -> "CompactSubgraph":
         ops: list[list[int]] = []
         in_f: int | None = None
@@ -476,7 +481,7 @@ class CompactSubgraph(nn.Module):
                 raise FpgaShapeError(f"Residual requires in_features={in_f} == out_features={cur_f}")
             ops[0][3] |= CFLAG_SAVE_RESIDUAL
             ops[-1][3] |= CFLAG_ADD_SAVED_RESIDUAL
-        return cls(device, [tuple(o) for o in ops], in_f, cur_f, tx_fp16=tx_fp16)
+        return cls(device, [tuple(o) for o in ops], in_f, cur_f, tx_fp16=tx_fp16, exec_mode=exec_mode)
 
     @classmethod
     def from_pre_ln_ffn(
@@ -488,6 +493,7 @@ class CompactSubgraph(nn.Module):
         act: str = "silu",
         residual: bool = True,
         tx_fp16: bool = False,
+        exec_mode: str = "auto",
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -503,7 +509,7 @@ class CompactSubgraph(nn.Module):
         f1 = CFLAG_APPLY_BIAS if fc1.bias is not None else 0
         f2 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)
         ops = [(COP_LAYERNORM, h_ln, ACT_LINEAR, f0), (COP_LINEAR, h1, act_mode, f1), (COP_LINEAR, h2, ACT_LINEAR, f2)]
-        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16)
+        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16, exec_mode=exec_mode)
 
     @classmethod
     def from_post_ln_ffn(
@@ -515,6 +521,7 @@ class CompactSubgraph(nn.Module):
         act: str = "silu",
         residual: bool = True,
         tx_fp16: bool = False,
+        exec_mode: str = "auto",
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -530,12 +537,13 @@ class CompactSubgraph(nn.Module):
         f1 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)
         f2 = CFLAG_APPLY_BIAS if has_aff else 0
         ops = [(COP_LINEAR, h1, act_mode, f0), (COP_LINEAR, h2, ACT_LINEAR, f1), (COP_LAYERNORM, h_ln, ACT_LINEAR, f2)]
-        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16)
+        return cls(device, ops, in_f, out_f, tx_fp16=tx_fp16, exec_mode=exec_mode)
 
     def extra_repr(self) -> str:
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, "
-            f"num_ops={self.num_ops}, tx_fp16={self.tx_fp16}, graph_id={self._graph_id}"
+            f"num_ops={self.num_ops}, tx_fp16={self.tx_fp16}, "
+            f"exec_mode={self.exec_mode!r}, graph_id={self._graph_id}"
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -548,7 +556,11 @@ class CompactSubgraph(nn.Module):
         orig_shape = x.shape
         x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         out_2d = self.fpga_device.exec_compact_graph(
-            self._graph_id, x_2d, expected_epoch=self._pool_epoch, tx_fp16=self.tx_fp16
+            self._graph_id,
+            x_2d,
+            expected_epoch=self._pool_epoch,
+            tx_fp16=self.tx_fp16,
+            exec_mode=self.exec_mode,
         )
         out = out_2d.to(device=x.device, dtype=x.dtype)
         if len(orig_shape) == 1:

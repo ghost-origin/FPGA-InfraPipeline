@@ -51,6 +51,16 @@ CFLAG_APPLY_BIAS = 0x1
 CFLAG_SAVE_RESIDUAL = 0x2
 CFLAG_ADD_SAVED_RESIDUAL = 0x4
 
+CEXEC_AUTO = 0
+CEXEC_FORCE_PS = 1
+CEXEC_FORCE_PL = 2
+
+CEXEC_MAP = {
+    "auto": CEXEC_AUTO,
+    "ps": CEXEC_FORCE_PS,
+    "pl": CEXEC_FORCE_PL,
+}
+
 ACT_LINEAR = 0
 ACT_RELU = 1
 ACT_ARGMAX = 2
@@ -86,6 +96,15 @@ def resolve_act_mode(act: str | None) -> int:
             f"Unsupported activation {act!r}; expected one of {tuple(ACT_MAP.keys())}"
         )
     return ACT_MAP[act]
+
+
+def resolve_exec_mode(exec_mode: str) -> int:
+    """Validate and translate a compact dispatch mode into its protocol code."""
+    if exec_mode not in CEXEC_MAP:
+        raise FpgaConfigError(
+            f"Unsupported exec_mode {exec_mode!r}; expected one of {tuple(CEXEC_MAP.keys())}"
+        )
+    return CEXEC_MAP[exec_mode]
 
 
 _REQ_FMT = "<IIIIII"
@@ -707,9 +726,15 @@ class FpgaDevice:
             return gid
 
     def exec_compact_graph(
-        self, graph_id: int, x_2d: torch.Tensor, expected_epoch: int | None = None, tx_fp16: bool = False
+        self,
+        graph_id: int,
+        x_2d: torch.Tensor,
+        expected_epoch: int | None = None,
+        tx_fp16: bool = False,
+        exec_mode: str = "auto",
     ) -> torch.Tensor:
         """Execute a registered v5 compact subgraph in ONE TCP round-trip."""
+        mode_code = resolve_exec_mode(exec_mode)
         batch_size = int(x_2d.shape[0])
         if expected_epoch is not None and expected_epoch != self._pool_epoch:
             raise FpgaInvalidHandleError(f"Stale compact graph_id={graph_id}")
@@ -735,7 +760,7 @@ class FpgaDevice:
             if graph_id not in self._compact_graph_meta:
                 raise FpgaInvalidHandleError(f"Unknown compact graph_id={graph_id}")
             sock = self._ensure_conn()
-            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_EXEC_COMPACT_GRAPH, graph_id, batch_size, 0, flags)
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_EXEC_COMPACT_GRAPH, graph_id, batch_size, mode_code, flags)
             try:
                 sock.sendall(hdr)
                 sock.sendall(x_payload)

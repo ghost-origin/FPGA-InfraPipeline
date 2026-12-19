@@ -31,6 +31,11 @@ constexpr uint32_t TFLAG_TX_FP16    = 0x4u;
 constexpr uint32_t COP_LINEAR    = 1u;
 constexpr uint32_t COP_LAYERNORM = 2u;
 
+// v5 compact execution dispatch modes (hdr.arg2 of TCMD_EXEC_COMPACT_GRAPH)
+constexpr uint32_t CEXEC_AUTO     = 0u;
+constexpr uint32_t CEXEC_FORCE_PS = 1u;
+constexpr uint32_t CEXEC_FORCE_PL = 2u;
+
 constexpr uint32_t CFLAG_APPLY_BIAS        = 0x1u;
 constexpr uint32_t CFLAG_SAVE_RESIDUAL     = 0x2u;
 constexpr uint32_t CFLAG_ADD_SAVED_RESIDUAL = 0x4u;

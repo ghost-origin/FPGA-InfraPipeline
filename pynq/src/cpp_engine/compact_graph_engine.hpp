@@ -12,6 +12,10 @@
 #endif
 
 #include "tensor_protocol.hpp"
+#ifdef USE_PYNQ_FPGA_CMA
+#include "fpga_gemv_driver.hpp"
+#include "gemv_backend.hpp"
+#endif
 
 namespace fpga_tensor {
 
@@ -21,6 +25,9 @@ struct CompactLinearWeight {
     int out_f = 0;
     int n_groups = 0;
     bool has_bias = false;
+    uint32_t pl_handle_id = 0u;
+    int pad_in_32 = 0;
+    int pad_out_8 = 0;
     std::vector<float> scales; // [out_f * n_groups]
     std::vector<int8_t> q;     // [out_f * pad_in], strictly [-127, 127]
     std::vector<float> bias;   // [out_f]
@@ -250,6 +257,88 @@ static void compact_layernorm(
     }
 }
 
+#ifdef USE_PYNQ_FPGA_CMA
+static inline void untile_compact_pl(
+    const float* y_hw,
+    int tile_b,
+    const CompactLinearWeight& w,
+    uint32_t act_mode,
+    bool use_b,
+    bool hw_did,
+    const float* res_tile,
+    float* dst_row_major
+) {
+    const int out_f = w.out_f;
+    const float* bptr = use_b ? w.bias.data() : nullptr;
+    for (int r = 0; r < out_f; ++r) {
+        const float* src = y_hw + static_cast<size_t>(r) * tile_b;
+        const float bv = (!hw_did && use_b) ? bptr[r] : 0.0f;
+        for (int b = 0; b < tile_b; ++b) {
+            float v = src[b];
+            if (!hw_did) {
+                v += bv;
+                if (res_tile) v += res_tile[static_cast<size_t>(b) * out_f + r];
+                v = apply_act_compact(v, act_mode);
+            } else if (res_tile) {
+                v += res_tile[static_cast<size_t>(b) * out_f + r];
+            }
+            dst_row_major[static_cast<size_t>(b) * out_f + r] = v;
+        }
+    }
+}
+
+static void compact_gemm_pl(
+    pynq_llm::FpgaGemvDriver& drv,
+    const pynq_llm::PackedMatrixPhy& meta,
+    const CompactLinearWeight& w,
+    const float* x,
+    int batch,
+    uint32_t act_mode,
+    bool apply_bias,
+    const float* res_add,
+    float* y,
+    std::vector<float>& x_pad,
+    std::vector<int8_t>& q_tmp,
+    std::vector<float>& s_tmp
+) {
+    const int in_f = w.in_f, out_f = w.out_f, pad_n = meta.n;
+    const bool use_b = apply_bias && w.has_bias;
+    const bool hw_use_bias = use_b && meta.has_bias && meta.phy_bias != 0u && meta.d <= 5120;
+    uint32_t hw_act = act_mode;
+    if ((res_add != nullptr && act_mode != ACT_LINEAR) || (use_b && !hw_use_bias)) {
+        hw_act = ACT_LINEAR;
+    }
+    const bool hw_did = (hw_act == act_mode) && (!use_b || hw_use_bias);
+    x_pad.assign(static_cast<size_t>(pad_n), 0.0f);
+    q_tmp.resize(static_cast<size_t>(pad_n));
+    s_tmp.resize(static_cast<size_t>(pad_n >> 5));
+    int prev_slot = -1, prev_b0 = 0, prev_tb = 0;
+    for (int b0 = 0, ti = 0; b0 < batch; b0 += 4, ++ti) {
+        const int slot = ti & 1;
+        const int tb = std::min(4, batch - b0);
+        for (int b = 0; b < tb; ++b) {
+            std::memcpy(x_pad.data(), x + static_cast<size_t>(b0 + b) * in_f, static_cast<size_t>(in_f) * sizeof(float));
+            pynq_llm::quantize_vec_q8(x_pad.data(), pad_n, q_tmp.data(), s_tmp.data());
+            drv.stage_input_x_slot(slot, q_tmp.data(), s_tmp.data(), pad_n, b);
+        }
+        const float* prev_y = (prev_slot >= 0) ? drv.wait_slot(prev_slot, nullptr) : nullptr;
+        drv.launch_slot(slot, meta, tb, static_cast<int>(hw_act), hw_use_bias, false);
+        if (prev_y != nullptr) {
+            const float* rptr = res_add ? (res_add + static_cast<size_t>(prev_b0) * out_f) : nullptr;
+            untile_compact_pl(prev_y, prev_tb, w, act_mode, use_b, hw_did, rptr,
+                              y + static_cast<size_t>(prev_b0) * out_f);
+        }
+        prev_slot = slot; prev_b0 = b0; prev_tb = tb;
+    }
+    if (prev_slot >= 0) {
+        const float* prev_y = drv.wait_slot(prev_slot, nullptr);
+        const float* rptr = res_add ? (res_add + static_cast<size_t>(prev_b0) * out_f) : nullptr;
+        untile_compact_pl(prev_y, prev_tb, w, act_mode, use_b, hw_did, rptr,
+                          y + static_cast<size_t>(prev_b0) * out_f);
+    }
+}
+#endif
+
 class CompactGraphEngine {
 public:
     void clear() {
@@ -261,7 +350,18 @@ public:
     size_t weight_count() const { return weights_.size(); }
     size_t graph_count() const { return graphs_.size(); }
 
-    void load_weight(uint32_t id, int in_f, int out_f, bool has_bias, const uint8_t* payload) {
+#ifdef USE_PYNQ_FPGA_CMA
+    void load_weight(
+        uint32_t id, int in_f, int out_f, bool has_bias, const uint8_t* payload,
+        pynq_llm::FpgaGemvDriver* drv = nullptr
+    ) {
+#else
+    void load_weight(
+        uint32_t id, int in_f, int out_f, bool has_bias, const uint8_t* payload,
+        void* drv = nullptr
+    ) {
+        (void)drv;
+#endif
         CompactLinearWeight w{};
         w.in_f = in_f;
         w.pad_in = ((in_f + 15) / 16) * 16;
@@ -279,6 +379,9 @@ public:
             w.bias.resize(static_cast<size_t>(out_f));
             std::memcpy(w.bias.data(), payload + s_bytes + q_cnt, static_cast<size_t>(out_f) * sizeof(float));
         }
+#ifdef USE_PYNQ_FPGA_CMA
+        shadow_weight_pl(id, w, drv);
+#endif
         weights_[id] = std::move(w);
     }
 
@@ -338,7 +441,18 @@ public:
         return (it == graphs_.end()) ? nullptr : &it->second;
     }
 
-    uint32_t exec_graph(uint32_t gid, const float* x_in, int batch, float* y_out) {
+#ifdef USE_PYNQ_FPGA_CMA
+    uint32_t exec_graph(
+        uint32_t gid, const float* x_in, int batch, float* y_out,
+        uint32_t exec_mode = CEXEC_AUTO, pynq_llm::FpgaGemvDriver* drv = nullptr
+    ) {
+#else
+    uint32_t exec_graph(
+        uint32_t gid, const float* x_in, int batch, float* y_out,
+        uint32_t exec_mode = CEXEC_AUTO, void* drv = nullptr
+    ) {
+        (void)exec_mode; (void)drv;
+#endif
         auto git = graphs_.find(gid);
         if (git == graphs_.end()) return STATUS_ERR_BAD_HANDLE;
         const auto& g = git->second;
@@ -362,7 +476,21 @@ public:
             const bool use_bias = (op.flags & CFLAG_APPLY_BIAS) != 0u;
             if (op.op_type == COP_LINEAR) {
                 const auto& w = weights_.at(op.handle_id);
+#ifdef USE_PYNQ_FPGA_CMA
+                const bool want_pl = (exec_mode == CEXEC_FORCE_PL) ||
+                                     (exec_mode == CEXEC_AUTO && batch >= kCompactPlMinBatch);
+                const pynq_llm::PackedMatrixPhy* meta =
+                    (drv && drv->ready() && w.pl_handle_id != 0u && want_pl)
+                        ? drv->get_handle(w.pl_handle_id) : nullptr;
+                if (meta != nullptr) {
+                    compact_gemm_pl(*drv, *meta, w, src, batch, op.act_mode, use_bias, rptr, dst,
+                                    pl_x_pad_, pl_q_tmp_, pl_s_tmp_);
+                } else {
+                    compact_gemm_q8_g16(w, src, batch, op.act_mode, use_bias, rptr, dst);
+                }
+#else
                 compact_gemm_q8_g16(w, src, batch, op.act_mode, use_bias, rptr, dst);
+#endif
                 cur_dim = w.out_f;
             } else {
                 const auto& ln = layernorms_.at(op.handle_id);
@@ -377,12 +505,56 @@ public:
     }
 
 private:
+#ifdef USE_PYNQ_FPGA_CMA
+    static constexpr int kCompactPlMinBatch = 4;
+
+    static void shadow_weight_pl(uint32_t id, CompactLinearWeight& w, pynq_llm::FpgaGemvDriver* drv) {
+        if (!drv || !drv->ready()) return;
+        const int pad_in_32 = ((w.in_f + 31) / 32) * 32;
+        const int pad_out_8 = ((w.out_f + 7) / 8) * 8;
+        if (pad_in_32 > 5120 || pad_out_8 > 5120) return;
+        const int ng32 = pad_in_32 >> 5;
+        const int s_words = (ng32 + 1) >> 1;
+        const size_t s_bytes = static_cast<size_t>(s_words) * 8u;
+        const size_t row_bytes = s_bytes + static_cast<size_t>(pad_in_32);
+        std::vector<uint8_t> packed(static_cast<size_t>(pad_out_8) * row_bytes, 0u);
+        std::vector<float> row_f(static_cast<size_t>(pad_in_32), 0.0f);
+        std::vector<int8_t> rq(static_cast<size_t>(pad_in_32));
+        std::vector<float> rs(static_cast<size_t>(ng32));
+        for (int r = 0; r < w.out_f; ++r) {
+            const int8_t* wq = w.q.data() + static_cast<size_t>(r) * w.pad_in;
+            const float* ws = w.scales.data() + static_cast<size_t>(r) * w.n_groups;
+            for (int k = 0; k < w.in_f; ++k) row_f[k] = static_cast<float>(wq[k]) * ws[k >> 4];
+            for (int k = w.in_f; k < pad_in_32; ++k) row_f[k] = 0.0f;
+            pynq_llm::quantize_vec_q8(row_f.data(), pad_in_32, rq.data(), rs.data());
+            uint8_t* dst = packed.data() + static_cast<size_t>(r) * row_bytes;
+            std::memcpy(dst, rs.data(), static_cast<size_t>(ng32) * sizeof(float));
+            std::memcpy(dst + s_bytes, rq.data(), static_cast<size_t>(pad_in_32));
+        }
+        std::vector<float> bpad;
+        const float* bptr = nullptr;
+        if (w.has_bias) {
+            bpad.assign(static_cast<size_t>(pad_out_8), 0.0f);
+            std::memcpy(bpad.data(), w.bias.data(), static_cast<size_t>(w.out_f) * sizeof(float));
+            bptr = bpad.data();
+        }
+        const uint32_t pl_id = 0x80000000u | id;
+        if (drv->load_packed_handle(pl_id, pad_in_32, pad_out_8, packed.data(), bptr, false)) {
+            w.pl_handle_id = pl_id;
+            w.pad_in_32 = pad_in_32;
+            w.pad_out_8 = pad_out_8;
+        }
+    }
+#endif
     std::unordered_map<uint32_t, CompactLinearWeight> weights_;
     std::unordered_map<uint32_t, CompactLayerNorm> layernorms_;
     std::unordered_map<uint32_t, CompactGraph> graphs_;
     std::vector<float> cur_buf_;
     std::vector<float> next_buf_;
     std::vector<float> res_buf_;
+    std::vector<float> pl_x_pad_;
+    std::vector<int8_t> pl_q_tmp_;
+    std::vector<float> pl_s_tmp_;
 };
 
 } // namespace fpga_tensor

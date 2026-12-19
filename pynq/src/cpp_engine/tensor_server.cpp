@@ -594,7 +594,7 @@ static void handle_client(int cfd) {
             const size_t b_bytes = has_bias ? static_cast<size_t>(out_f) * sizeof(float) : 0;
             rx_buf.resize(s_bytes + q_bytes + b_bytes);
             if (!recv_exact(cfd, rx_buf.data(), rx_buf.size())) return;
-            compact_eng.load_weight(handle_id, in_f, out_f, has_bias, rx_buf.data());
+            compact_eng.load_weight(handle_id, in_f, out_f, has_bias, rx_buf.data(), &drv);
             StatusResp resp{STATUS_OK, static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
                             static_cast<uint32_t>(compact_eng.weight_count()), us_since(t0)};
             if (!send_exact(cfd, &resp, sizeof(resp))) return;
@@ -647,6 +647,7 @@ static void handle_client(int cfd) {
         if (hdr.cmd == TCMD_EXEC_COMPACT_GRAPH) {
             uint32_t gid = hdr.arg0;
             int batch_size = static_cast<int>(hdr.arg1);
+            uint32_t exec_mode = (hdr.arg2 <= CEXEC_FORCE_PL) ? hdr.arg2 : CEXEC_AUTO;
             bool rx_fp16 = (hdr.arg3 & TFLAG_RX_FP16) != 0;
             bool tx_fp16 = (hdr.arg3 & TFLAG_TX_FP16) != 0;
             const CompactGraph* cg = compact_eng.get_graph(gid);
@@ -671,7 +672,7 @@ static void handle_client(int cfd) {
             }
             out_buf.resize(static_cast<size_t>(batch_size) * cg->out_f * sizeof(float));
             uint32_t st = compact_eng.exec_graph(
-                gid, x_ptr, batch_size, reinterpret_cast<float*>(out_buf.data())
+                gid, x_ptr, batch_size, reinterpret_cast<float*>(out_buf.data()), exec_mode, &drv
             );
             if (st != STATUS_OK) {
                 ExecResp resp{st, 0, 0, 0};
