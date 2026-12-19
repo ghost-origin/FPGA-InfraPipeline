@@ -1,0 +1,42 @@
+{
+  "demo_name": "ccpn_stage1_fpga_demo",
+  "fpga_torch_version": "0.5.0",
+  "hw_version": 5,
+  "pynq_endpoint": "192.168.2.99:5001",
+  "checkpoint_path": "G:/v1_ghost_lab_archive/workv5_b1_v3_ccpn_assembly/fpga_stage1_readonly_demo/bc_ccpn_full_s29_readonly.pt",
+  "source_commit": "8d768ded",
+  "n_params": 213784,
+  "genuine_stage1_source": "G:/v1_ghost_lab_archive/workv5_b1_v3_ccpn_assembly/bc_demos_v32_pilot/bc_shard_00.pt",
+  "offloaded_subgraphs": [
+    "map_embed",
+    "belief_embed",
+    "map_to_belief_pre_ln_ffn",
+    "belief_to_map_pre_ln_ffn",
+    "map_self_post_ln_ffn",
+    "belief_self_post_ln_ffn",
+    "fusion_gate"
+  ],
+  "host_fp32_redline_kept": [
+    "F_4_helmholtz_free_energy",
+    "3_sector_potential_heads",
+    "gro_hazard_head",
+    "supermartingale_wealth_recursion",
+    "unimodal_beta_heads",
+    "masked_softmax_-1e9",
+    "triple_critic_head",
+    "wave_encoder",
+    "memory_gru",
+    "L1_L2_belief_updates"
+  ],
+  "files": [
+    "manifest.json",
+    "fpga_backend_demo.py",
+    "subgraph_parity_report.json",
+    "async_overlap_trace.json",
+    "readme.md"
+  ],
+  "suite_a_passed": true,
+  "suite_c_parity_gates_passed": true,
+  "suite_c_all_required_gates_passed": true,
+  "suite_c_absolute_calibration_note": "Uncalibrated BC pilot has no gro_calibration and 0/120 chamber entries; CPU FP32 and FPGA match identically at 1.0."
+}

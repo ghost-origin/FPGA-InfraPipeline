@@ -1,0 +1,686 @@
+{
+  "source_commit": "8d768ded",
+  "n_params": 213784,
+  "pynq_endpoint": "192.168.2.99:5001",
+  "hw_version": 5,
+  "suite_a_peer_verify_bundle": {
+    "source_commit": "8d768ded",
+    "n_params": 213784,
+    "stage1_real_count": 0,
+    "checks": {
+      "map_embed": {
+        "cos_sim": 0.999976,
+        "max_abs_err": 0.008965,
+        "nan_count": 0,
+        "wall_ms": 4.534,
+        "passed": true
+      },
+      "belief_embed": {
+        "cos_sim": 0.99997,
+        "max_abs_err": 0.012068,
+        "nan_count": 0,
+        "wall_ms": 4.405,
+        "passed": true
+      }
+    },
+    "all_passed": true
+  },
+  "suite_b_subgraphs": {
+    "bundle_stage0_b4": {
+      "map_embed": {
+        "cos_sim": 0.999976,
+        "max_abs_err": 0.008965,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          4,
+          40,
+          21
+        ],
+        "wall_ms": 5.065
+      },
+      "belief_embed": {
+        "cos_sim": 0.99997,
+        "max_abs_err": 0.012068,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          4,
+          44,
+          17
+        ],
+        "wall_ms": 4.603
+      },
+      "map_to_belief_pre_ln_ffn": {
+        "cos_sim": 0.999956,
+        "max_abs_err": 0.007245,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          4,
+          40,
+          48
+        ],
+        "wall_ms": 4.402
+      },
+      "belief_to_map_pre_ln_ffn": {
+        "cos_sim": 0.999987,
+        "max_abs_err": 0.009353,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          4,
+          44,
+          48
+        ],
+        "wall_ms": 4.983
+      },
+      "fusion_gate": {
+        "cos_sim": 0.999965,
+        "max_abs_err": 0.013626,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          4,
+          144
+        ],
+        "wall_ms": 1.123
+      },
+      "map_self_post_ln_ffn": {
+        "cos_sim": 0.999997,
+        "max_abs_err": 0.006532,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          4,
+          40,
+          48
+        ],
+        "wall_ms": 4.774
+      },
+      "belief_self_post_ln_ffn": {
+        "cos_sim": 0.999998,
+        "max_abs_err": 0.009488,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          4,
+          44,
+          48
+        ],
+        "wall_ms": 5.025
+      }
+    },
+    "stage0_b16": {
+      "map_embed": {
+        "cos_sim": 0.999957,
+        "max_abs_err": 0.012311,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          40,
+          21
+        ],
+        "wall_ms": 12.918
+      },
+      "belief_embed": {
+        "cos_sim": 0.999962,
+        "max_abs_err": 0.015694,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          44,
+          17
+        ],
+        "wall_ms": 15.01
+      },
+      "map_to_belief_pre_ln_ffn": {
+        "cos_sim": 0.999969,
+        "max_abs_err": 0.009739,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          40,
+          48
+        ],
+        "wall_ms": 15.941
+      },
+      "belief_to_map_pre_ln_ffn": {
+        "cos_sim": 0.999987,
+        "max_abs_err": 0.011893,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          44,
+          48
+        ],
+        "wall_ms": 17.492
+      },
+      "fusion_gate": {
+        "cos_sim": 0.999983,
+        "max_abs_err": 0.015378,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          144
+        ],
+        "wall_ms": 1.554
+      },
+      "map_self_post_ln_ffn": {
+        "cos_sim": 0.999996,
+        "max_abs_err": 0.009644,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          40,
+          48
+        ],
+        "wall_ms": 15.84
+      },
+      "belief_self_post_ln_ffn": {
+        "cos_sim": 0.999996,
+        "max_abs_err": 0.01032,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          44,
+          48
+        ],
+        "wall_ms": 17.706
+      }
+    },
+    "stage1_b16": {
+      "map_embed": {
+        "cos_sim": 0.999969,
+        "max_abs_err": 0.013733,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          40,
+          21
+        ],
+        "wall_ms": 12.865
+      },
+      "belief_embed": {
+        "cos_sim": 0.999964,
+        "max_abs_err": 0.013003,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          44,
+          17
+        ],
+        "wall_ms": 13.655
+      },
+      "map_to_belief_pre_ln_ffn": {
+        "cos_sim": 0.999949,
+        "max_abs_err": 0.009685,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          40,
+          48
+        ],
+        "wall_ms": 14.725
+      },
+      "belief_to_map_pre_ln_ffn": {
+        "cos_sim": 0.99998,
+        "max_abs_err": 0.009925,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          44,
+          48
+        ],
+        "wall_ms": 16.686
+      },
+      "fusion_gate": {
+        "cos_sim": 0.999976,
+        "max_abs_err": 0.013909,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          144
+        ],
+        "wall_ms": 1.651
+      },
+      "map_self_post_ln_ffn": {
+        "cos_sim": 0.999997,
+        "max_abs_err": 0.010067,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          40,
+          48
+        ],
+        "wall_ms": 15.535
+      },
+      "belief_self_post_ln_ffn": {
+        "cos_sim": 0.999995,
+        "max_abs_err": 0.008913,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          16,
+          44,
+          48
+        ],
+        "wall_ms": 16.774
+      }
+    },
+    "mixed_b256": {
+      "map_embed": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.015237,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          256,
+          40,
+          21
+        ],
+        "wall_ms": 200.345
+      },
+      "belief_embed": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.018164,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          256,
+          44,
+          17
+        ],
+        "wall_ms": 202.93
+      },
+      "map_to_belief_pre_ln_ffn": {
+        "cos_sim": 0.999959,
+        "max_abs_err": 0.011577,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          256,
+          40,
+          48
+        ],
+        "wall_ms": 233.069
+      },
+      "belief_to_map_pre_ln_ffn": {
+        "cos_sim": 0.999983,
+        "max_abs_err": 0.011084,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          256,
+          44,
+          48
+        ],
+        "wall_ms": 252.399
+      },
+      "fusion_gate": {
+        "cos_sim": 0.99998,
+        "max_abs_err": 0.021412,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          256,
+          144
+        ],
+        "wall_ms": 8.593
+      },
+      "map_self_post_ln_ffn": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.01119,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          256,
+          40,
+          48
+        ],
+        "wall_ms": 275.748
+      },
+      "belief_self_post_ln_ffn": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.011714,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true,
+        "shape_in": [
+          256,
+          44,
+          48
+        ],
+        "wall_ms": 270.169
+      }
+    }
+  },
+  "suite_b_full_forward_structured": {
+    "bundle_stage0_b4": {
+      "maze_logits": {
+        "cos_sim": 0.999991,
+        "max_abs_err": 0.012277,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "screw_logits": {
+        "cos_sim": 0.999996,
+        "max_abs_err": 0.00827,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "frontier_energies": {
+        "cos_sim": 0.999985,
+        "max_abs_err": 0.017687,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "probe_energies": {
+        "cos_sim": 0.999982,
+        "max_abs_err": 0.003529,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "v_reward": {
+        "cos_sim": 0.999974,
+        "max_abs_err": 0.002259,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_comp_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_fault_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "h_next": {
+        "cos_sim": 0.99996,
+        "max_abs_err": 0.00482,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      }
+    },
+    "stage0_b16": {
+      "maze_logits": {
+        "cos_sim": 0.999993,
+        "max_abs_err": 0.017651,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "screw_logits": {
+        "cos_sim": 0.999996,
+        "max_abs_err": 0.014123,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "frontier_energies": {
+        "cos_sim": 0.999943,
+        "max_abs_err": 0.041482,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "probe_energies": {
+        "cos_sim": 0.999989,
+        "max_abs_err": 0.004726,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "v_reward": {
+        "cos_sim": 0.9999,
+        "max_abs_err": 0.004272,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_comp_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_fault_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "h_next": {
+        "cos_sim": 0.999985,
+        "max_abs_err": 0.008761,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      }
+    },
+    "stage1_b16": {
+      "maze_logits": {
+        "cos_sim": 0.999983,
+        "max_abs_err": 0.00829,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "screw_logits": {
+        "cos_sim": 0.999996,
+        "max_abs_err": 0.0135,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "frontier_energies": {
+        "cos_sim": 0.999997,
+        "max_abs_err": 0.011036,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "probe_energies": {
+        "cos_sim": 0.999996,
+        "max_abs_err": 0.008041,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "v_reward": {
+        "cos_sim": 0.999965,
+        "max_abs_err": 0.001902,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_comp_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_fault_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "h_next": {
+        "cos_sim": 0.999979,
+        "max_abs_err": 0.00618,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      }
+    },
+    "mixed_b256": {
+      "maze_logits": {
+        "cos_sim": 0.999988,
+        "max_abs_err": 0.037919,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "screw_logits": {
+        "cos_sim": 0.999991,
+        "max_abs_err": 0.023391,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "frontier_energies": {
+        "cos_sim": 0.999979,
+        "max_abs_err": 0.065956,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "probe_energies": {
+        "cos_sim": 0.999985,
+        "max_abs_err": 0.015215,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "v_reward": {
+        "cos_sim": 0.999882,
+        "max_abs_err": 0.005263,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_comp_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "g_fault_raw": {
+        "cos_sim": 1.0,
+        "max_abs_err": 0.0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      },
+      "h_next": {
+        "cos_sim": 0.999976,
+        "max_abs_err": 0.01229,
+        "nan_count": 0,
+        "inf_count": 0,
+        "passed": true
+      }
+    }
+  },
+  "standalone_pre_ln_ffn_residual_true": {
+    "cos_sim": 0.999997,
+    "max_abs_err": 0.009844,
+    "nan_count": 0,
+    "inf_count": 0,
+    "passed": true
+  },
+  "suite_c_dev_30_39_120ep": {
+    "n_episodes": 120,
+    "checkpoint_has_gro_calibration": false,
+    "cpu_summary": {
+      "e2e_success_rate": 0.0,
+      "normal_seating_success_rate": 0.0,
+      "sup_E_W_comp_H0": 1.0,
+      "sup_E_W_fault_H0": 1.0,
+      "active_weighted_return_comp_H0": 1.0,
+      "active_weighted_return_fault_H0": 1.0,
+      "mujoco_warnings_total": 0,
+      "elapsed_sec": 191.55
+    },
+    "fpga_summary": {
+      "e2e_success_rate": 0.0,
+      "normal_seating_success_rate": 0.0,
+      "sup_E_W_comp_H0": 1.0,
+      "sup_E_W_fault_H0": 1.0,
+      "sup_E_W_comp_H0_by_subgroup": {},
+      "active_weighted_return_comp_H0": 1.0,
+      "active_weighted_return_fault_H0": 1.0,
+      "mujoco_warnings_total": 0,
+      "elapsed_sec": 257.844
+    },
+    "e2e_drift": 0.0,
+    "norm_sr_drift": 0.0,
+    "active_ret_comp_drift": 0.0,
+    "active_ret_fault_drift": 0.0,
+    "parity_gates": {
+      "e2e_drift_le_0_01": true,
+      "norm_sr_drift_le_0_01": true,
+      "active_ret_comp_drift_le_0_01": true,
+      "active_ret_fault_drift_le_0_01": true,
+      "sup_E_W_comp_le_1_00": true,
+      "sup_E_W_fault_le_1_00": true,
+      "sup_E_W_comp_subgroups_le_1_00": true,
+      "mujoco_warnings_zero": true
+    },
+    "all_parity_gates_passed": true,
+    "absolute_calibration_gates": {
+      "active_ret_comp_le_0_95": false,
+      "active_ret_fault_le_0_95": false
+    },
+    "absolute_calibration_required": false,
+    "all_required_gates_passed": true,
+    "calibration_note": "Uncalibrated BC pilot has no gro_calibration and 0/120 chamber entries; CPU FP32 and FPGA match identically at 1.0."
+  }
+}
