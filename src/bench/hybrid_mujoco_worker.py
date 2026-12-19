@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import MISSING, asdict, fields
+import gc
 from multiprocessing.connection import Client
 import os
 import sys
@@ -43,6 +44,24 @@ class _SharedMjModelCache:
         self._cache: OrderedDict[tuple[Any, ...], tuple[Any, Any]] = OrderedDict()
         self.hits = 0
         self.misses = 0
+        self.evictions = 0
+
+    @property
+    def size(self) -> int:
+        with self._lock:
+            return len(self._cache)
+
+    def trim_to(self, target_entries: int) -> int:
+        limit = max(0, int(target_entries))
+        evicted = 0
+        with self._lock:
+            while len(self._cache) > limit:
+                self._cache.popitem(last=False)
+                self.evictions += 1
+                evicted += 1
+        if evicted > 0:
+            gc.collect()
+        return evicted
 
     def _clone_scene(self, tmpl: Any, q_init: Any, cfg: Any) -> Any:
         data = self._mujoco.MjData(tmpl.model)
@@ -69,6 +88,7 @@ class _SharedMjModelCache:
                 self._cache[key] = (tmpl, q_init)
                 while len(self._cache) > self._max_models:
                     self._cache.popitem(last=False)
+                    self.evictions += 1
         return self._clone_scene(tmpl, q_init, cfg)
 
 
@@ -127,6 +147,19 @@ def main(argv: list[str]) -> int:
                         "rss_mb": proc.memory_info().rss / (1024.0 * 1024.0),
                         "cache_hits": cache.hits if cache else 0,
                         "cache_misses": cache.misses if cache else 0,
+                        "evictions": cache.evictions if cache else 0,
+                        "cache_size": cache.size if cache else 0,
+                    },
+                ))
+            elif cmd == "trim_cache":
+                evicted = cache.trim_to(int(payload)) if cache else 0
+                conn.send((
+                    "trimmed",
+                    {
+                        "evicted": evicted,
+                        "cache_size": cache.size if cache else 0,
+                        "evictions": cache.evictions if cache else 0,
+                        "rss_mb": proc.memory_info().rss / (1024.0 * 1024.0),
                     },
                 ))
             elif cmd == "reset_group":
