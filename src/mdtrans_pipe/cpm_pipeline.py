@@ -750,11 +750,9 @@ def run_cpm_fpga(
 
     def _sidecar_worker():
         s5_docs: dict[int, object] = {}
-        sidecar_stream = (
-            torch.cuda.Stream(priority=0)
-            if (is_cuda_sidecar and not is_gpulock and torch.cuda.is_available())
-            else None
-        )
+        # Keep default CUDA stream on Windows WDDM: non-default PyTorch stream deadlocks/aborts
+        # with concurrent TurboMind C++ engine inside UniMERNet MFR Predict.
+        sidecar_stream = None
         try:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="s3_s4") as pool:
                 while True:
