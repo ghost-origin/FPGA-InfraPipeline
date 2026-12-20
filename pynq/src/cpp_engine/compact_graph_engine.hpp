@@ -25,6 +25,7 @@ struct CompactLinearWeight {
     int out_f = 0;
     int n_groups = 0;
     bool has_bias = false;
+    bool w4_mode = false;
     uint32_t pl_handle_id = 0u;
     int pad_in_32 = 0;
     int pad_out_8 = 0;
@@ -101,6 +102,39 @@ static inline void quantize_row_q8_g16(
     for (int g = 0; g < n_groups; ++g) {
         const int base = g << 4;
         const int lim = std::min(16, in_f - base);
+#ifdef __ARM_NEON
+        if (lim == 16) {
+            const float* xg = src + base;
+            float32x4_t v0 = vld1q_f32(xg);
+            float32x4_t v1 = vld1q_f32(xg + 4);
+            float32x4_t v2 = vld1q_f32(xg + 8);
+            float32x4_t v3 = vld1q_f32(xg + 12);
+            float32x4_t vm0 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
+            float32x4_t vm1 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
+            float32x4_t vm = vmaxq_f32(vm0, vm1);
+            float32x2_t m2 = vmax_f32(vget_low_f32(vm), vget_high_f32(vm));
+            const float max_abs = vget_lane_f32(vpmax_f32(m2, m2), 0);
+            const float s = (max_abs > 0.0f) ? (max_abs / 127.0f) : 0.0f;
+            const float inv = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+            s_dst[g] = s;
+            float32x4_t vinv = vdupq_n_f32(inv);
+            float32x4_t vhalf = vdupq_n_f32(0.5f);
+            float32x4_t vnhalf = vdupq_n_f32(-0.5f);
+            float32x4_t vzero = vdupq_n_f32(0.0f);
+            int8x16_t vmin8 = vdupq_n_s8(-127);
+            int8x16_t vmax8 = vdupq_n_s8(127);
+            auto q4 = [&](float32x4_t vf) -> int16x4_t {
+                float32x4_t a = vmulq_f32(vf, vinv);
+                a = vaddq_f32(a, vbslq_f32(vcgeq_f32(a, vzero), vhalf, vnhalf));
+                return vqmovn_s32(vcvtq_s32_f32(a));
+            };
+            int8x8_t b0 = vqmovn_s16(vcombine_s16(q4(v0), q4(v1)));
+            int8x8_t b1 = vqmovn_s16(vcombine_s16(q4(v2), q4(v3)));
+            int8x16_t b16 = vminq_s8(vmaxq_s8(vcombine_s8(b0, b1), vmin8), vmax8);
+            vst1q_s8(q_dst + base, b16);
+            continue;
+        }
+#endif
         float max_abs = 0.0f;
         for (int k = 0; k < lim; ++k) {
             float a = std::fabs(src[base + k]);
@@ -308,15 +342,17 @@ static inline void untile_compact_pl(
 #ifdef __ARM_NEON
     if (tile_b == 4 && hw_did) {
         const int vec_end = out_f & ~3;
-        for (; r < vec_end; r += 4) {
-            float32x4x4_t v = vld4q_f32(y_hw + static_cast<size_t>(r) * 4);
+        #pragma omp parallel for schedule(static) if(out_f >= 1024)
+        for (int rr = 0; rr < vec_end; rr += 4) {
+            float32x4x4_t v = vld4q_f32(y_hw + static_cast<size_t>(rr) * 4);
             for (int b = 0; b < 4; ++b) {
-                float* dst = dst_row_major + static_cast<size_t>(b) * out_f + r;
+                float* dst = dst_row_major + static_cast<size_t>(b) * out_f + rr;
                 float32x4_t vb = v.val[b];
-                if (res_tile) vb = vaddq_f32(vb, vld1q_f32(res_tile + static_cast<size_t>(b) * out_f + r));
+                if (res_tile) vb = vaddq_f32(vb, vld1q_f32(res_tile + static_cast<size_t>(b) * out_f + rr));
                 vst1q_f32(dst, vb);
             }
         }
+        r = vec_end;
     }
 #endif
     for (; r < out_f; ++r) {
@@ -336,14 +372,37 @@ static inline void untile_compact_pl(
     }
 }
 
-static void compact_gemm_pl(
-    pynq_llm::FpgaGemvDriver& drv,
-    const pynq_llm::PackedMatrixPhy& meta,
-    const CompactLinearWeight& w,
-    const float* x,
-    int batch,
+struct CompactPlStage {
+    const pynq_llm::PackedMatrixPhy* meta;
+    const CompactLinearWeight* w;
+    uint32_t act_mode;
+    uint32_t hw_act;
+    bool use_b;
+    bool hw_use_bias;
+    bool hw_did;
+};
+
+static inline CompactPlStage make_pl_stage(
+    const pynq_llm::PackedMatrixPhy* meta,
+    const CompactLinearWeight* w,
     uint32_t act_mode,
     bool apply_bias,
+    bool has_res
+) {
+    const bool use_b = apply_bias && w->has_bias;
+    const bool hw_use_bias = use_b && meta->has_bias && meta->phy_bias != 0u && meta->d <= 5120;
+    uint32_t hw_act = act_mode;
+    if ((has_res && act_mode != ACT_LINEAR) || (use_b && !hw_use_bias)) hw_act = ACT_LINEAR;
+    const bool hw_did = (hw_act == act_mode) && (!use_b || hw_use_bias);
+    return CompactPlStage{meta, w, act_mode, hw_act, use_b, hw_use_bias, hw_did};
+}
+
+static void compact_chain_pl(
+    pynq_llm::FpgaGemvDriver& drv,
+    const CompactPlStage* stages,
+    size_t n_chain,
+    const float* x,
+    int batch,
     const float* res_add,
     float* y,
     std::vector<float>& x_pad,
@@ -351,14 +410,9 @@ static void compact_gemm_pl(
     std::vector<float>& s_tmp,
     std::vector<uint8_t>& x_packed
 ) {
-    const int in_f = w.in_f, out_f = w.out_f, pad_n = meta.n;
-    const bool use_b = apply_bias && w.has_bias;
-    const bool hw_use_bias = use_b && meta.has_bias && meta.phy_bias != 0u && meta.d <= 5120;
-    uint32_t hw_act = act_mode;
-    if ((res_add != nullptr && act_mode != ACT_LINEAR) || (use_b && !hw_use_bias)) {
-        hw_act = ACT_LINEAR;
-    }
-    const bool hw_did = (hw_act == act_mode) && (!use_b || hw_use_bias);
+    const auto& s0 = stages[0];
+    const auto& sl = stages[n_chain - 1];
+    const int in_f = s0.w->in_f, out_f = sl.w->out_f, pad_n = s0.meta->n;
     const bool pre_q = (batch >= 32);
     const int ng32 = pad_n >> 5;
     const size_t s_bytes = static_cast<size_t>((ng32 + 1) >> 1) * 8u;
@@ -400,18 +454,24 @@ static void compact_gemm_pl(
             }
         }
         const float* prev_y = (prev_slot >= 0) ? drv.wait_slot(prev_slot, nullptr) : nullptr;
-        drv.launch_slot(slot, meta, tb, static_cast<int>(hw_act), hw_use_bias, false);
+        drv.launch_slot(slot, *s0.meta, tb, static_cast<int>(s0.hw_act), s0.hw_use_bias, n_chain > 1);
         if (prev_y != nullptr) {
             const float* rptr = res_add ? (res_add + static_cast<size_t>(prev_b0) * out_f) : nullptr;
-            untile_compact_pl(prev_y, prev_tb, w, act_mode, use_b, hw_did, rptr,
+            untile_compact_pl(prev_y, prev_tb, *sl.w, sl.act_mode, sl.use_b, sl.hw_did, rptr,
                               y + static_cast<size_t>(prev_b0) * out_f);
+        }
+        for (size_t k = 1; k < n_chain; ++k) {
+            drv.wait_slot_u64(slot);
+            drv.stage_q8_output_to_x_slot(slot, slot, stages[k - 1].meta->d, tb);
+            const auto& sk = stages[k];
+            drv.launch_slot(slot, *sk.meta, tb, static_cast<int>(sk.hw_act), sk.hw_use_bias, k + 1 < n_chain);
         }
         prev_slot = slot; prev_b0 = b0; prev_tb = tb;
     }
     if (prev_slot >= 0) {
         const float* prev_y = drv.wait_slot(prev_slot, nullptr);
         const float* rptr = res_add ? (res_add + static_cast<size_t>(prev_b0) * out_f) : nullptr;
-        untile_compact_pl(prev_y, prev_tb, w, act_mode, use_b, hw_did, rptr,
+        untile_compact_pl(prev_y, prev_tb, *sl.w, sl.act_mode, sl.use_b, sl.hw_did, rptr,
                           y + static_cast<size_t>(prev_b0) * out_f);
     }
 }
@@ -431,12 +491,12 @@ public:
 #ifdef USE_PYNQ_FPGA_CMA
     void load_weight(
         uint32_t id, int in_f, int out_f, bool has_bias, const uint8_t* payload,
-        pynq_llm::FpgaGemvDriver* drv = nullptr
+        pynq_llm::FpgaGemvDriver* drv = nullptr, bool w4_mode = false
     ) {
 #else
     void load_weight(
         uint32_t id, int in_f, int out_f, bool has_bias, const uint8_t* payload,
-        void* drv = nullptr
+        void* drv = nullptr, bool w4_mode = false
     ) {
         (void)drv;
 #endif
@@ -446,6 +506,7 @@ public:
         w.out_f = out_f;
         w.n_groups = w.pad_in >> 4;
         w.has_bias = has_bias;
+        w.w4_mode = w4_mode;
         const size_t s_cnt = static_cast<size_t>(out_f) * w.n_groups;
         const size_t q_cnt = static_cast<size_t>(out_f) * w.pad_in;
         const size_t s_bytes = s_cnt * sizeof(float);
@@ -458,7 +519,7 @@ public:
             std::memcpy(w.bias.data(), payload + s_bytes + q_cnt, static_cast<size_t>(out_f) * sizeof(float));
         }
 #ifdef USE_PYNQ_FPGA_CMA
-        shadow_weight_pl(id, w, drv);
+        shadow_weight_pl(id, w, drv, w4_mode);
 #endif
         weights_[id] = std::move(w);
     }
@@ -548,7 +609,7 @@ public:
             if (op.flags & CFLAG_SAVE_RESIDUAL) {
                 std::memcpy(res_buf_.data(), src, static_cast<size_t>(batch) * cur_dim * sizeof(float));
             }
-            const bool is_last = (i + 1 == n_ops);
+            bool is_last = (i + 1 == n_ops);
             float* dst = is_last ? y_out : next_buf_.data();
             const float* rptr = (op.flags & CFLAG_ADD_SAVED_RESIDUAL) ? res_buf_.data() : nullptr;
             const bool use_bias = (op.flags & CFLAG_APPLY_BIAS) != 0u;
@@ -561,15 +622,43 @@ public:
                     (drv && drv->ready() && w.pl_handle_id != 0u && want_pl)
                         ? drv->get_handle(w.pl_handle_id) : nullptr;
                 if (meta != nullptr) {
-                    compact_gemm_pl(*drv, *meta, w, src, batch, op.act_mode, use_bias, rptr, dst,
-                                    pl_x_pad_, pl_q_tmp_, pl_s_tmp_, pl_x_packed_);
+                    CompactPlStage st_buf[16];
+                    size_t n_st = 0;
+                    st_buf[n_st++] = make_pl_stage(meta, &w, op.act_mode, use_bias, rptr != nullptr);
+                    size_t end_i = i;
+                    while (end_i + 1 < n_ops && n_st < 16) {
+                        const auto& cur_st = st_buf[n_st - 1];
+                        const auto& cur_op = g.ops[end_i];
+                        if (!cur_st.hw_did || (cur_op.flags & CFLAG_ADD_SAVED_RESIDUAL) ||
+                            cur_st.w->out_f != cur_st.meta->d || (cur_st.meta->d % 128) != 0 ||
+                            cur_st.meta->d > 5120) break;
+                        const auto& nx_op = g.ops[end_i + 1];
+                        if (nx_op.op_type != COP_LINEAR || (nx_op.flags & CFLAG_SAVE_RESIDUAL)) break;
+                        const auto& nx_w = weights_.at(nx_op.handle_id);
+                        if (nx_w.in_f != cur_st.meta->d || nx_w.pl_handle_id == 0u) break;
+                        const pynq_llm::PackedMatrixPhy* nx_meta = drv->get_handle(nx_w.pl_handle_id);
+                        if (!nx_meta) break;
+                        st_buf[n_st++] = make_pl_stage(
+                            nx_meta, &nx_w, nx_op.act_mode,
+                            (nx_op.flags & CFLAG_APPLY_BIAS) != 0u,
+                            (nx_op.flags & CFLAG_ADD_SAVED_RESIDUAL) != 0u);
+                        ++end_i;
+                    }
+                    i = end_i;
+                    is_last = (i + 1 == n_ops);
+                    dst = is_last ? y_out : next_buf_.data();
+                    rptr = (g.ops[i].flags & CFLAG_ADD_SAVED_RESIDUAL) ? res_buf_.data() : nullptr;
+                    compact_chain_pl(*drv, st_buf, n_st, src, batch, rptr, dst,
+                                     pl_x_pad_, pl_q_tmp_, pl_s_tmp_, pl_x_packed_);
+                    cur_dim = st_buf[n_st - 1].w->out_f;
                 } else {
                     compact_gemm_q8_g16(w, src, batch, op.act_mode, use_bias, rptr, dst);
+                    cur_dim = w.out_f;
                 }
 #else
                 compact_gemm_q8_g16(w, src, batch, op.act_mode, use_bias, rptr, dst);
-#endif
                 cur_dim = w.out_f;
+#endif
             } else {
                 const auto& ln = layernorms_.at(op.handle_id);
                 compact_layernorm(ln, src, batch, op.act_mode, use_bias, rptr, dst);
@@ -586,15 +675,20 @@ private:
 #ifdef USE_PYNQ_FPGA_CMA
     static constexpr int kCompactPlMinBatch = 4;
 
-    static void shadow_weight_pl(uint32_t id, CompactLinearWeight& w, pynq_llm::FpgaGemvDriver* drv) {
+    static void shadow_weight_pl(
+        uint32_t id, CompactLinearWeight& w, pynq_llm::FpgaGemvDriver* drv, bool w4_mode
+    ) {
         if (!drv || !drv->ready()) return;
         const int pad_in_32 = ((w.in_f + 31) / 32) * 32;
         const int pad_out_8 = ((w.out_f + 7) / 8) * 8;
         if (pad_in_32 > 5120 || pad_out_8 > 5120) return;
         const int ng32 = pad_in_32 >> 5;
-        const int s_words = (ng32 + 1) >> 1;
-        const size_t s_bytes = static_cast<size_t>(s_words) * 8u;
-        const size_t row_bytes = s_bytes + static_cast<size_t>(pad_in_32);
+        const size_t s_bytes = w4_mode
+            ? (static_cast<size_t>((ng32 + 3) >> 2) * 8u)
+            : (static_cast<size_t>((ng32 + 1) >> 1) * 8u);
+        const size_t row_bytes = w4_mode
+            ? pynq_llm::FpgaGemvDriver::packed_row_bytes_w4(pad_in_32)
+            : pynq_llm::FpgaGemvDriver::packed_row_bytes(pad_in_32);
         std::vector<uint8_t> packed(static_cast<size_t>(pad_out_8) * row_bytes, 0u);
         std::vector<float> row_f(static_cast<size_t>(pad_in_32), 0.0f);
         std::vector<int8_t> rq(static_cast<size_t>(pad_in_32));
@@ -604,10 +698,33 @@ private:
             const float* ws = w.scales.data() + static_cast<size_t>(r) * w.n_groups;
             for (int k = 0; k < w.in_f; ++k) row_f[k] = static_cast<float>(wq[k]) * ws[k >> 4];
             for (int k = w.in_f; k < pad_in_32; ++k) row_f[k] = 0.0f;
-            pynq_llm::quantize_vec_q8(row_f.data(), pad_in_32, rq.data(), rs.data());
             uint8_t* dst = packed.data() + static_cast<size_t>(r) * row_bytes;
-            std::memcpy(dst, rs.data(), static_cast<size_t>(ng32) * sizeof(float));
-            std::memcpy(dst + s_bytes, rq.data(), static_cast<size_t>(pad_in_32));
+            if (!w4_mode) {
+                pynq_llm::quantize_vec_q8(row_f.data(), pad_in_32, rq.data(), rs.data());
+                std::memcpy(dst, rs.data(), static_cast<size_t>(ng32) * sizeof(float));
+                std::memcpy(dst + s_bytes, rq.data(), static_cast<size_t>(pad_in_32));
+            } else {
+                uint16_t* sb = reinterpret_cast<uint16_t*>(dst);
+                uint8_t* qn = dst + s_bytes;
+                for (int g = 0; g < ng32; ++g) {
+                    const float* rg = row_f.data() + (g << 5);
+                    float ma = 0.0f;
+                    for (int k = 0; k < 32; ++k) ma = std::max(ma, std::fabs(rg[k]));
+                    float sf = (ma > 0.0f) ? (ma / 7.0f) : 0.0f;
+                    uint32_t su = 0u; std::memcpy(&su, &sf, 4);
+                    uint16_t bf = static_cast<uint16_t>((su + 0x7FFFu) >> 16);
+                    sb[g] = bf;
+                    uint32_t eu = static_cast<uint32_t>(bf) << 16;
+                    float se = 0.0f; std::memcpy(&se, &eu, 4);
+                    float inv = (se > 0.0f) ? (1.0f / se) : 0.0f;
+                    uint8_t* qg = qn + (g << 4);
+                    for (int k = 0; k < 32; k += 2) {
+                        int q0 = std::max(-7, std::min(7, static_cast<int>(std::lrintf(rg[k] * inv))));
+                        int q1 = std::max(-7, std::min(7, static_cast<int>(std::lrintf(rg[k + 1] * inv))));
+                        qg[k >> 1] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                    }
+                }
+            }
         }
         std::vector<float> bpad;
         const float* bptr = nullptr;
@@ -617,7 +734,7 @@ private:
             bptr = bpad.data();
         }
         const uint32_t pl_id = 0x80000000u | id;
-        if (drv->load_packed_handle(pl_id, pad_in_32, pad_out_8, packed.data(), bptr, false)) {
+        if (drv->load_packed_handle(pl_id, pad_in_32, pad_out_8, packed.data(), bptr, w4_mode)) {
             w.pl_handle_id = pl_id;
             w.pad_in_32 = pad_in_32;
             w.pad_out_8 = pad_out_8;

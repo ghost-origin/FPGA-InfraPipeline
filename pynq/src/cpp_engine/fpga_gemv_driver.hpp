@@ -103,6 +103,9 @@ public:
 #ifdef USE_PYNQ_FPGA_CMA
     size_t cma_total_bytes() const { return w_pool_bytes_; }
     size_t cma_used_bytes() const { return w_pool_used_; }
+    size_t bias_pool_free_bytes() const {
+        return (bias_pool_bytes_ > bias_pool_used_) ? (bias_pool_bytes_ - bias_pool_used_) : 0u;
+    }
     size_t handle_count() const { return handle_reg_.size(); }
 
     bool init(size_t total_weight_bytes, int max_d = 50008, int max_batch = 4) {
@@ -363,19 +366,33 @@ public:
         const size_t y_ch_words = static_cast<size_t>(num_grps_ch) * static_cast<size_t>(batch_size) * 5u;
         const uint64_t* y_base = reinterpret_cast<const uint64_t*>(y_slot_ptr(y_slot));
         uint64_t* x_base = x_slot_ptr(x_slot);
-        for (int ch = 0; ch < 4; ++ch) {
-            const uint64_t* yc = y_base + static_cast<size_t>(ch) * y_ch_words;
-            for (int grp = 0; grp < num_grps_ch; ++grp) {
-                const int gg = ch * num_grps_ch + grp;
-                for (int b = 0; b < batch_size; ++b) {
+        // Sequential 64-bit stores per batch row to maximize uncached CMA write-combining.
+        for (int b = 0; b < batch_size; ++b) {
+            uint64_t* xrow = x_base + static_cast<size_t>(b) * x_stride;
+            uint32_t s_lo = 0u;
+            int gg = 0;
+            for (int ch = 0; ch < 4; ++ch) {
+                const uint64_t* yc = y_base + static_cast<size_t>(ch) * y_ch_words;
+                for (int grp = 0; grp < num_grps_ch; ++grp, ++gg) {
                     const uint64_t* src = yc + (static_cast<size_t>(grp) * batch_size + b) * 5u;
-                    uint64_t* xrow = x_base + static_cast<size_t>(b) * x_stride;
-                    reinterpret_cast<uint32_t*>(xrow)[gg] = static_cast<uint32_t>(src[0]);
-                    uint64_t* qdst = xrow + s_words + static_cast<size_t>(gg) * 4u;
+                    const uint32_t s = static_cast<uint32_t>(src[0]);
+                    if ((gg & 1) == 0) {
+                        s_lo = s;
+                    } else {
+                        xrow[gg >> 1] = static_cast<uint64_t>(s_lo) | (static_cast<uint64_t>(s) << 32);
+                    }
+                }
+            }
+            uint64_t* qdst = xrow + s_words;
+            for (int ch = 0; ch < 4; ++ch) {
+                const uint64_t* yc = y_base + static_cast<size_t>(ch) * y_ch_words;
+                for (int grp = 0; grp < num_grps_ch; ++grp) {
+                    const uint64_t* src = yc + (static_cast<size_t>(grp) * batch_size + b) * 5u;
                     qdst[0] = src[1];
                     qdst[1] = src[2];
                     qdst[2] = src[3];
                     qdst[3] = src[4];
+                    qdst += 4;
                 }
             }
         }

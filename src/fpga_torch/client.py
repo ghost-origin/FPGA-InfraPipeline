@@ -41,6 +41,12 @@ TCMD_LOAD_COMPACT_W = 8
 TCMD_LOAD_LAYERNORM = 9
 TCMD_REGISTER_COMPACT_GRAPH = 10
 TCMD_EXEC_COMPACT_GRAPH = 11
+TCMD_QUERY_CAPS = 12
+
+TCAP_W4_COMPACT = 0x1
+TCAP_NEON_FP16 = 0x2
+TCAP_OUT_Q8_CHAIN = 0x4
+TCAP_STREAM_RECV = 0x8
 
 TFLAG_HAS_BIAS = 0x1
 TFLAG_WEIGHT_W4 = 0x2
@@ -203,6 +209,15 @@ class DeviceTelemetry:
         if self.total_board_us <= 0:
             return 0.0
         return (self.total_q8_equiv_weight_bytes / 1e9) / (self.total_board_us / 1e6)
+
+
+@dataclass
+class CapsInfo:
+    hw_version: int
+    max_batch: int
+    cap_flags: int
+    cma_free_mb: float
+    bias_free_kb: float
 
 
 class FutureTensor:
@@ -387,6 +402,29 @@ class FpgaDevice:
                 weight_count=w_cnt,
                 cma_total_mb=cma_tot_kb / 1024.0,
                 cma_used_mb=cma_used_kb / 1024.0,
+            )
+
+    def query_caps(self) -> CapsInfo:
+        """Query v6 server capability bitmask and free CMA / bias pool budgets."""
+        with self._lock:
+            sock = self._ensure_conn()
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_QUERY_CAPS, 0, 0, 0, 0)
+            try:
+                sock.sendall(hdr)
+                status, hw_ver, max_b, cap_flags, cma_free_kb, bias_free_kb = struct.unpack(
+                    _PING_RESP_FMT, _recv_exact(sock, _PING_RESP_SIZE)
+                )
+            except (OSError, ConnectionError) as exc:
+                self._drop_conn_locked()
+                raise FpgaConnectionError(f"FPGA query_caps transport failed: {exc}") from exc
+            raise_for_status(status, "FPGA query_caps failed")
+            self._hw_version = int(hw_ver)
+            return CapsInfo(
+                hw_version=hw_ver,
+                max_batch=max_b,
+                cap_flags=cap_flags,
+                cma_free_mb=cma_free_kb / 1024.0,
+                bias_free_kb=float(bias_free_kb),
             )
 
     def reset_pool(self) -> None:
@@ -691,12 +729,14 @@ class FpgaDevice:
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
         handle_id: int | None = None,
+        precision: str = "q8",
     ) -> tuple[int, int, int]:
-        """Upload 16-aligned Q8_0 compact linear weight (+ optional FP32 bias)."""
+        """Upload 16-aligned compact linear weight (Q8_0 or PL W4A8 + optional FP32 bias)."""
+        prec = validate_precision(precision)
         packed_w, _, out_f = pack_weight_q8_g16(weight)
         in_f = int(weight.shape[1])
         has_bias = bias is not None
-        flags = TFLAG_HAS_BIAS if has_bias else 0
+        flags = (TFLAG_HAS_BIAS if has_bias else 0) | (TFLAG_WEIGHT_W4 if prec == "w4" else 0)
         bias_bytes = (
             bias.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes()
             if has_bias
@@ -709,17 +749,15 @@ class FpgaDevice:
             sock = self._ensure_conn()
             hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_LOAD_COMPACT_W, handle_id, in_f, out_f, flags)
             try:
-                sock.sendall(hdr)
-                sock.sendall(packed_w)
-                if has_bias:
-                    sock.sendall(bias_bytes)
-                status, _, _, _ = struct.unpack(
+                self._send_frame(sock, hdr, packed_w, bias_bytes)
+                status, cma_used_kb, _, _ = struct.unpack(
                     _STATUS_RESP_FMT, _recv_exact(sock, _STATUS_RESP_SIZE)
                 )
             except (OSError, ConnectionError) as exc:
                 self._drop_conn_locked()
                 raise FpgaConnectionError(f"FPGA load_compact_weight failed: {exc}") from exc
             raise_for_status(status, f"FPGA load_compact_weight failed handle={handle_id}")
+            self.telemetry.cma_used_mb = cma_used_kb / 1024.0
             self._compact_w_meta[handle_id] = (in_f, out_f, len(packed_w))
             return handle_id, in_f, out_f
 

@@ -1,5 +1,6 @@
 CXX := g++
-CXXFLAGS := -O3 -std=c++17 -Wall -Wextra -fopenmp
+CXXFLAGS := -O3 -std=c++17 -Wall -Wextra -fopenmp -pthread
+LDFLAGS := -pthread
 UNAME_M := $(shell uname -m)
 
 ifeq ($(findstring arm,$(UNAME_M)),arm)

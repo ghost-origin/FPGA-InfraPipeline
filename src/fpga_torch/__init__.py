@@ -2,7 +2,7 @@
 
 from . import functional, nn, pipeline
 from .autograd import FpgaLinearAutograd
-from .client import DeviceTelemetry, FpgaDevice, FutureTensor, PingInfo
+from .client import CapsInfo, DeviceTelemetry, FpgaDevice, FutureTensor, PingInfo
 from .exceptions import (
     FpgaConfigError,
     FpgaConnectionError,
@@ -53,6 +53,7 @@ __all__ = [
     "FrozenAnchorReuse",
     "VALID_ANCHOR_MODES",
     "extract_tensor_dict",
+    "CapsInfo",
     "CompactSubgraph",
     "DeviceTelemetry",
     "FpgaConfigError",

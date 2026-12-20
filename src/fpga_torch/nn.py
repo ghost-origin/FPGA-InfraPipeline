@@ -528,6 +528,7 @@ class CompactSubgraph(nn.Module):
         fpga_max_rows: int | None = None,
         host_fallback: nn.Module | None = None,
         fallback_on_error: bool = True,
+        precision: str = "q8",
     ) -> "CompactSubgraph":
         ops: list[list[int]] = []
         in_f: int | None = None
@@ -536,7 +537,11 @@ class CompactSubgraph(nn.Module):
             if isinstance(mod, (nn.Dropout, nn.Identity)):
                 continue
             if isinstance(mod, nn.Linear):
-                hid, inf, outf = device.load_compact_weight(mod.weight, mod.bias)
+                hid, inf, outf = (
+                    device.load_compact_weight(mod.weight, mod.bias, precision=precision)
+                    if precision != "q8"
+                    else device.load_compact_weight(mod.weight, mod.bias)
+                )
                 if in_f is None:
                     in_f = inf
                 cur_f = outf
@@ -591,6 +596,7 @@ class CompactSubgraph(nn.Module):
         fpga_max_rows: int | None = None,
         host_fallback: nn.Module | None = None,
         fallback_on_error: bool = True,
+        precision: str = "q8",
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -600,8 +606,16 @@ class CompactSubgraph(nn.Module):
         dim = int(ln.normalized_shape[0])
         has_aff = ln.weight is not None and ln.bias is not None
         h_ln = device.load_layernorm(dim, float(ln.eps), ln.weight if has_aff else None, ln.bias if has_aff else None)
-        h1, in_f, _ = device.load_compact_weight(fc1.weight, fc1.bias)
-        h2, _, out_f = device.load_compact_weight(fc2.weight, fc2.bias)
+        h1, in_f, _ = (
+            device.load_compact_weight(fc1.weight, fc1.bias, precision=precision)
+            if precision != "q8"
+            else device.load_compact_weight(fc1.weight, fc1.bias)
+        )
+        h2, _, out_f = (
+            device.load_compact_weight(fc2.weight, fc2.bias, precision=precision)
+            if precision != "q8"
+            else device.load_compact_weight(fc2.weight, fc2.bias)
+        )
         f0 = (CFLAG_APPLY_BIAS if has_aff else 0) | (CFLAG_SAVE_RESIDUAL if residual else 0)
         f1 = CFLAG_APPLY_BIAS if fc1.bias is not None else 0
         f2 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)
@@ -627,6 +641,7 @@ class CompactSubgraph(nn.Module):
         fpga_max_rows: int | None = None,
         host_fallback: nn.Module | None = None,
         fallback_on_error: bool = True,
+        precision: str = "q8",
     ) -> "CompactSubgraph":
         act_mode = resolve_act_mode(act)
         if act_mode == ACT_ARGMAX:
@@ -635,8 +650,16 @@ class CompactSubgraph(nn.Module):
             raise FpgaShapeError("Post-LN FFN residual requires fc1.in_features == fc2.out_features")
         dim = int(ln.normalized_shape[0])
         has_aff = ln.weight is not None and ln.bias is not None
-        h1, in_f, _ = device.load_compact_weight(fc1.weight, fc1.bias)
-        h2, _, out_f = device.load_compact_weight(fc2.weight, fc2.bias)
+        h1, in_f, _ = (
+            device.load_compact_weight(fc1.weight, fc1.bias, precision=precision)
+            if precision != "q8"
+            else device.load_compact_weight(fc1.weight, fc1.bias)
+        )
+        h2, _, out_f = (
+            device.load_compact_weight(fc2.weight, fc2.bias, precision=precision)
+            if precision != "q8"
+            else device.load_compact_weight(fc2.weight, fc2.bias)
+        )
         h_ln = device.load_layernorm(dim, float(ln.eps), ln.weight if has_aff else None, ln.bias if has_aff else None)
         f0 = (CFLAG_APPLY_BIAS if fc1.bias is not None else 0) | (CFLAG_SAVE_RESIDUAL if residual else 0)
         f1 = (CFLAG_APPLY_BIAS if fc2.bias is not None else 0) | (CFLAG_ADD_SAVED_RESIDUAL if residual else 0)

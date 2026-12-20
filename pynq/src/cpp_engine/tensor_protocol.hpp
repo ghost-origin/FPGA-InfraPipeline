@@ -17,6 +17,13 @@ constexpr uint32_t TCMD_LOAD_COMPACT_W = 8u;
 constexpr uint32_t TCMD_LOAD_LAYERNORM = 9u;
 constexpr uint32_t TCMD_REGISTER_COMPACT_GRAPH = 10u;
 constexpr uint32_t TCMD_EXEC_COMPACT_GRAPH = 11u;
+constexpr uint32_t TCMD_QUERY_CAPS = 12u;
+
+// v6 capability bits returned by TCMD_QUERY_CAPS
+constexpr uint32_t TCAP_W4_COMPACT   = 0x1u;
+constexpr uint32_t TCAP_NEON_FP16    = 0x2u;
+constexpr uint32_t TCAP_OUT_Q8_CHAIN = 0x4u;
+constexpr uint32_t TCAP_STREAM_RECV  = 0x8u;
 
 // arg3 flags for TCMD_LOAD_WEIGHT / TCMD_LOAD_COMPACT_W / TCMD_LOAD_LAYERNORM
 constexpr uint32_t TFLAG_HAS_BIAS  = 0x1u;
@@ -70,6 +77,15 @@ struct PingResp {
     uint32_t weight_count;
     uint32_t cma_total_kb;
     uint32_t cma_used_kb;
+};
+
+struct CapsResp {
+    uint32_t status;
+    uint32_t hw_version;
+    uint32_t max_batch;
+    uint32_t cap_flags;
+    uint32_t cma_free_kb;
+    uint32_t bias_free_kb;
 };
 
 struct StatusResp {
