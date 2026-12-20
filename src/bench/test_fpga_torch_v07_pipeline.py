@@ -29,8 +29,15 @@ from fpga_torch import (
 from fpga_torch.pipeline import (
     CpuMirrorPolicySync,
     DeferredResetScheduler,
+    DoubleBufferedPinnedPrefetcher,
     DualStreamPinnedPrefetcher,
+    EpisodeKeyedSlotCache,
     FlatRolloutBuffer,
+    FrozenAnchorReuse,
+    Stage1StaticL1Cache,
+    ThreadedSlotUpdater,
+    VALID_ANCHOR_MODES,
+    compute_p_blocked_fast,
     pack_tw_array,
     sample_pool_rss_mib,
 )
@@ -47,20 +54,40 @@ def _expect(exc_type: type[BaseException], fn, label: str) -> None:
 def test_version_exports_and_domain_clean() -> None:
     assert fpga_torch.__version__ == "0.7.0"
     assert importlib_metadata.version("fpga-torch") == "0.7.0"
-    for name in ("pipeline", "FrozenAnchorCache", "extract_tensor_dict"):
+    for name in ("pipeline", "FrozenAnchorCache", "FrozenAnchorReuse", "VALID_ANCHOR_MODES", "extract_tensor_dict"):
         assert hasattr(fpga_torch, name), f"Missing fpga_torch.{name}"
     for name in (
         "CpuMirrorPolicySync",
         "DeferredResetScheduler",
+        "DoubleBufferedPinnedPrefetcher",
         "DualStreamPinnedPrefetcher",
+        "EpisodeKeyedSlotCache",
         "FlatRolloutBuffer",
+        "FrozenAnchorCache",
+        "FrozenAnchorReuse",
+        "Stage1StaticL1Cache",
+        "ThreadedSlotUpdater",
+        "VALID_ANCHOR_MODES",
+        "compute_p_blocked_fast",
+        "extract_tensor_dict",
         "pack_tw_array",
         "sample_pool_rss_mib",
     ):
         assert hasattr(fp_pipe, name), f"Missing pipeline.{name}"
+    assert DoubleBufferedPinnedPrefetcher is DualStreamPinnedPrefetcher
+    assert EpisodeKeyedSlotCache is Stage1StaticL1Cache
+    assert not torch.cuda.is_initialized()
     pkg_dir = Path(fpga_torch.__file__).resolve().parent
     targets = list((pkg_dir / "pipeline").glob("*.py")) + [pkg_dir / "rl.py"]
-    forbidden = ("maze_logits", "screw_logits", "ANCHOR_SCALAR_KEYS", "workv5_b1", "v5_screw_maze_lab")
+    forbidden = (
+        "maze_logits",
+        "screw_logits",
+        "ANCHOR_SCALAR_KEYS",
+        "kl_divergence",
+        "SCREW_SKILL_CONT_MASK",
+        "workv5_b1",
+        "v5_screw_maze_lab",
+    )
     for path in targets:
         text = path.read_text(encoding="utf-8")
         for token in forbidden:
@@ -257,6 +284,111 @@ def test_async_anchor_runner_offline_fallback() -> None:
     print("  [7] PASS: AsyncAnchorRunner offline circuit-breaker fallback 0.0 diff")
 
 
+class _MockCal:
+    def logit_blocked(self, ev: torch.Tensor, wev: torch.Tensor) -> torch.Tensor:
+        return 0.25 - 0.8 * ev + 1.3 * wev
+
+
+def test_stage1_cache_and_p_blocked() -> None:
+    cache = Stage1StaticL1Cache(3)
+    _expect(TypeError, lambda: cache.get(0, None, (1, 2)), "None episode_id")  # type: ignore[arg-type]
+    _expect(TypeError, lambda: cache.put(0, True, (1, 2), {}), "bool episode_id")  # type: ignore[arg-type]
+    _expect(ValueError, lambda: cache.get(0, -1, (1, 2)), "negative episode_id")
+    eid0 = cache.episode_id(0)
+    arr = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    cache.put(0, eid0, (0.5, 4, 10), {"feat": arr})
+    hit = cache.get(0, eid0, (0.5, 4, 10))
+    assert hit is not None and float(np.max(np.abs(hit["feat"] - arr))) == 0.0
+    hit["feat"][0] = 999.0
+    hit2 = cache.get(0, eid0, (0.5, 4, 10))
+    assert hit2 is not None and float(hit2["feat"][0]) == 1.0
+    eid1 = cache.invalidate(0)
+    assert eid1 > eid0 and cache.get(0, eid0, (0.5, 4, 10)) is None
+    assert cache.get(0, eid1, (0.5, 4, 10)) is None
+    assert cache.hits == 2 and cache.misses == 2 and cache.hit_rate == 0.5
+    cal = _MockCal()
+    le = [torch.tensor(0.3), torch.tensor(-1.2), torch.tensor(2.0)]
+    we = [torch.tensor(0.1), torch.tensor(0.9), torch.tensor(0.0)]
+    got_seq = compute_p_blocked_fast(cal, le, we)
+    got_t = compute_p_blocked_fast(cal, torch.stack(le), torch.stack(we))
+    ref = cal.logit_blocked(torch.stack(le), torch.stack(we)).sigmoid()
+    assert float((got_seq - ref).abs().max().item()) == 0.0
+    assert float((got_t - ref).abs().max().item()) == 0.0
+    print("  [8] PASS: Stage1StaticL1Cache + compute_p_blocked_fast 0.0 diff")
+
+
+class _StatefulSlot:
+    def __init__(self, wid: int) -> None:
+        self.wid = wid
+        self.acc = 0.0
+
+    def update(self, val: float) -> float:
+        self.acc = self.acc * 0.5 + float(val) + float(self.wid) * 0.1
+        return self.acc
+
+
+def test_threaded_slot_updater() -> None:
+    u1, u2 = ThreadedSlotUpdater(max_workers=4), ThreadedSlotUpdater(max_workers=2)
+    try:
+        s_ref = [_StatefulSlot(i) for i in range(12)]
+        s_par = [_StatefulSlot(i) for i in range(12)]
+        vals = [float(i) * 0.37 - 1.1 for i in range(12)]
+        r_b1 = [s_ref[0].update(vals[0])]
+        p_b1 = u1.update_slots(s_par, [0], [vals[0]])
+        assert u1.inline_batches == 1 and u1.parallel_batches == 0 and r_b1 == p_b1
+        wids = list(range(1, 12))
+        r_rest = [s_ref[w].update(vals[w]) for w in wids]
+        p_rest = u1.update_slots(s_par, wids, [vals[w] for w in wids])
+        assert u1.parallel_batches == 1 and r_rest == p_rest
+        assert max(abs(a.acc - b.acc) for a, b in zip(s_ref, s_par)) == 0.0
+        _expect(ValueError, lambda: u1.map_slots([0, 0], lambda w, p: p, [1, 2]), "duplicate worker_id")
+        assert u2.map_slots([2, 0], lambda w, p: (w, p), [7, 9]) == [(2, 7), (0, 9)]
+    finally:
+        u1.close(); u1.close(); u2.close()
+    print("  [9] PASS: ThreadedSlotUpdater 0.000e+00 parity, B=1 inline, zero globals")
+
+
+def test_anchor_reuse_and_prefetch_ctx() -> None:
+    assert VALID_ANCHOR_MODES == ("0x", "1x", "recompute")
+    t_roll, nw, chunk_len = 4, 3, 2
+    req_k, opt_k = ("logits", "alpha"), ("gro_p_zc", "gro_p_zf")
+    logits = torch.randn(t_roll, nw, 6)
+    alpha = torch.randn(t_roll, nw, 4)
+    p_zc = torch.rand(t_roll, nw)
+    p_zf = torch.rand(t_roll, nw)
+    r0 = FrozenAnchorReuse("0x", t_roll, nw, req_k, optional_keys=opt_k)
+    for t in range(t_roll):
+        r0.record_batch_step(t, {"logits": logits[t], "alpha": alpha[t], "gro_p_zc": p_zc[t], "gro_p_zf": p_zf[t]})
+    c0 = r0.prepare_update_chunks(chunk_len, "cpu")
+    assert c0 is not None and set(c0.keys()) == {"logits", "alpha", "gro_p_zc", "gro_p_zf"}
+    ref_full = {
+        "logits": logits.permute(1, 0, 2).reshape(6, 2, 6),
+        "alpha": alpha.permute(1, 0, 2).reshape(6, 2, 4),
+        "gro_p_zc": p_zc.permute(1, 0).reshape(6, 2),
+        "gro_p_zf": p_zf.permute(1, 0).reshape(6, 2),
+    }
+    r1 = FrozenAnchorReuse("1x", t_roll, nw, req_k, optional_keys=opt_k)
+    r1.prepare_update_chunks(chunk_len, "cpu", precompute_fn=lambda: ref_full)
+    idx = torch.tensor([0, 3, 5], dtype=torch.long)
+    mb0, mb1 = r0.slice_minibatch(idx), r1.slice_minibatch(idx)
+    assert r1.precompute_calls == 1
+    for k in ref_full:
+        assert float((mb0[k] - ref_full[k][idx]).abs().max().item()) == 0.0
+        assert float((mb1[k] - ref_full[k][idx]).abs().max().item()) == 0.0
+    r_leg = FrozenAnchorReuse("1x", t_roll, nw, req_k, optional_keys=opt_k)
+    c_leg = r_leg.prepare_update_chunks(chunk_len, "cpu", precompute_fn=lambda: {"logits": ref_full["logits"], "alpha": ref_full["alpha"]})
+    assert c_leg is not None and set(c_leg.keys()) == {"logits", "alpha"}
+    rr = FrozenAnchorReuse("recompute", t_roll, nw, req_k, optional_keys=opt_k)
+    assert rr.prepare_update_chunks(chunk_len, "cpu") is None
+    mbr = rr.slice_minibatch(idx, fallback_fn=lambda: {k: v[idx] for k, v in ref_full.items()})
+    assert rr.recompute_calls == 1 and float((mbr["gro_p_zc"] - ref_full["gro_p_zc"][idx]).abs().max().item()) == 0.0
+    with DoubleBufferedPinnedPrefetcher({"x": logits}, device="cpu", max_batch=2) as pref:
+        batches = list(pref.iter_batches(np.arange(t_roll), batch_size=2))
+        assert len(batches) == 2 and batches[0][0]["x"].shape == (2, nw, 6)
+    pref.close()
+    print("  [10] PASS: FrozenAnchorReuse 0x/1x/recompute + gro_p_zc/gro_p_zf + prefetch ctx")
+
+
 def main() -> None:
     print("=== fpga_torch 0.7.0 Lightweight Single-Core CPU Tests ===")
     test_version_exports_and_domain_clean()
@@ -266,6 +398,10 @@ def main() -> None:
     test_deferred_reset_scheduler()
     test_dual_stream_prefetcher()
     test_async_anchor_runner_offline_fallback()
+    test_stage1_cache_and_p_blocked()
+    test_threaded_slot_updater()
+    test_anchor_reuse_and_prefetch_ctx()
+    assert not torch.cuda.is_initialized()
     print("[ALL fpga_torch 0.7.0 PIPELINE TESTS PASSED]")
 
 

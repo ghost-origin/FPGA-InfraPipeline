@@ -171,3 +171,20 @@ class DualStreamPinnedPrefetcher:
         finally:
             if self.stream is not None:
                 torch.cuda.current_stream(self.device).wait_stream(self.stream)
+
+    def close(self) -> None:
+        if self.stream is not None:
+            torch.cuda.current_stream(self.device).wait_stream(self.stream)
+            self.stream = None
+        self._stage_obs.clear()
+        self._stage_tgt.clear()
+        self._events.clear()
+
+    def __enter__(self) -> "DualStreamPinnedPrefetcher":
+        return self
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
+        self.close()
+
+
+DoubleBufferedPinnedPrefetcher = DualStreamPinnedPrefetcher

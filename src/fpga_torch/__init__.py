@@ -33,7 +33,13 @@ from .quant import (
     q8_row_words,
     w4_row_words,
 )
-from .rl import AsyncAnchorRunner, FrozenAnchorCache, extract_tensor_dict
+from .rl import (
+    VALID_ANCHOR_MODES,
+    AsyncAnchorRunner,
+    FrozenAnchorCache,
+    FrozenAnchorReuse,
+    extract_tensor_dict,
+)
 
 __version__ = "0.7.0"
 
@@ -44,6 +50,8 @@ __all__ = [
     "pipeline",
     "AsyncAnchorRunner",
     "FrozenAnchorCache",
+    "FrozenAnchorReuse",
+    "VALID_ANCHOR_MODES",
     "extract_tensor_dict",
     "CompactSubgraph",
     "DeviceTelemetry",
