@@ -90,16 +90,25 @@ def _configure_tf32() -> None:
 
 
 class VramMonitor:
-    """Background pynvml sampler tracking true whole-card GPU VRAM peak (MiB)."""
+    """Background sampler tracking whole-card GPU VRAM peak (MiB), process RSS peak (MiB), and CPU load."""
 
     def __init__(self, interval_s: float = 0.25) -> None:
         self.interval_s = interval_s
         self.peak_mb = 0.0
+        self.peak_host_ram_mb = 0.0
         self.samples_mb: list[float] = []
+        self._cpu_samples: list[float] = []
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._handle = None
         self._nvml = None
+        self._proc = None
+
+    @property
+    def avg_cpu_pct(self) -> float:
+        if not self._cpu_samples:
+            return 0.0
+        return round(sum(self._cpu_samples) / len(self._cpu_samples), 1)
 
     def start(self) -> None:
         try:
@@ -110,6 +119,14 @@ class VramMonitor:
             self._handle = pynvml.nvmlDeviceGetHandleByIndex(0)
         except Exception:
             self._nvml = None
+        try:
+            import psutil
+
+            self._proc = psutil.Process(os.getpid())
+            self._proc.cpu_percent(interval=None)
+        except Exception:
+            self._proc = None
+        if self._nvml is None and self._proc is None:
             return
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -117,19 +134,29 @@ class VramMonitor:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
-            try:
-                used = self._nvml.nvmlDeviceGetMemoryInfo(self._handle).used / (1024 ** 2)
-                self.samples_mb.append(used)
-                if used > self.peak_mb:
-                    self.peak_mb = used
-            except Exception:
-                pass
+            if self._nvml is not None:
+                try:
+                    used = self._nvml.nvmlDeviceGetMemoryInfo(self._handle).used / (1024 ** 2)
+                    self.samples_mb.append(used)
+                    if used > self.peak_mb:
+                        self.peak_mb = used
+                except Exception:
+                    pass
+            if self._proc is not None:
+                try:
+                    rss_mb = self._proc.memory_info().rss / (1024 ** 2)
+                    if rss_mb > self.peak_host_ram_mb:
+                        self.peak_host_ram_mb = rss_mb
+                    self._cpu_samples.append(float(self._proc.cpu_percent(interval=None)))
+                except Exception:
+                    pass
             self._stop.wait(self.interval_s)
 
     def stop(self) -> float:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        self.peak_host_ram_mb = round(self.peak_host_ram_mb, 1)
         return round(self.peak_mb, 1)
 
 
@@ -177,6 +204,8 @@ class PipelineRunReport:
     fpga_stats: dict = field(default_factory=dict)
     chunks: list[dict] = field(default_factory=list)
     docs: list[dict] = field(default_factory=list)
+    peak_host_ram_mb: float = 0.0
+    avg_cpu_pct: float = 0.0
 
 
 def _render_pure_markdown(middle_json: dict, doc_out_dir: Path, pdf_stem: str) -> DocSummary:
@@ -215,7 +244,13 @@ def _render_pure_markdown(middle_json: dict, doc_out_dir: Path, pdf_stem: str) -
     )
 
 
-def _init_cpu_hybrid_models(lang: str = "ch", inline_formula_enable: bool = True, fpga_device=None):
+def _init_cpu_hybrid_models(
+    lang: str = "ch",
+    inline_formula_enable: bool = True,
+    fpga_device=None,
+    precision: str = "q8",
+    fpga_max_batch: int | None = None,
+):
     """Initialize all sidecar models on CPU (0 MB GPU VRAM) using already-cached weights,
     then optionally offload ReadingOrder + UniMERNet 8L Decoder to PYNQ-Z2 via fpga_torch."""
     import mineru.model.ocr.pytorch_paddle as pp_mod
@@ -256,6 +291,8 @@ def _init_cpu_hybrid_models(lang: str = "ch", inline_formula_enable: bool = True
             min_params=65536,
             fuse_ffn=True,
             max_cma_mb=98.0,
+            precision=precision,
+            fpga_max_batch=fpga_max_batch,
         )
         dec_core = hybrid_model.mfr_model.model.decoder.model.decoder
         dec_core.eval()
@@ -265,9 +302,14 @@ def _init_cpu_hybrid_models(lang: str = "ch", inline_formula_enable: bool = True
             min_params=65536,
             fuse_ffn=True,
             max_cma_mb=98.0,
+            precision=precision,
+            fpga_max_batch=fpga_max_batch,
         )
         fpga_report = {
             "enabled": True,
+            "profile": "max_vram",
+            "precision": precision,
+            "fpga_max_batch": fpga_max_batch,
             "reading_order_linears": ro_rep.offloaded_linear,
             "unimernet_decoder_linears": dec_rep.offloaded_linear,
             "unimernet_fused_ffn": dec_rep.fused_ffn_pairs,
@@ -598,6 +640,8 @@ def run_baseline(pdf_paths: list[Path], out_root: Path, chunk_size: int = 12) ->
         fpga_stats={"enabled": False},
         chunks=[asdict(c) for c in chunk_timings],
         docs=[asdict(d) for d in doc_summaries],
+        peak_host_ram_mb=vram_mon.peak_host_ram_mb,
+        avg_cpu_pct=vram_mon.avg_cpu_pct,
     )
 
 
@@ -612,10 +656,13 @@ def run_cpm_fpga(
     johnson_schedule: bool = True,
     precision: str = "q8",
     max_ffn_blocks: int = 1,
+    rx_fp16: bool = False,
+    fpga_max_batch: int | None = 4,
 ) -> PipelineRunReport:
-    """CPM 3-tier heterogeneous pipeline supporting 'slack', 'gpulock', and 'max_vram' profiles."""
-    if offload_profile not in ("slack", "gpulock", "max_vram"):
+    """CPM 3-tier heterogeneous pipeline supporting 'cpu_parallel', 'slack', 'gpulock', and 'max_vram'."""
+    if offload_profile not in ("cpu_parallel", "slack", "gpulock", "max_vram"):
         raise ValueError(f"Unsupported offload_profile={offload_profile!r}")
+    is_cpu_only = offload_profile == "cpu_parallel"
     is_gpulock = offload_profile == "gpulock"
     is_cuda_sidecar = offload_profile in ("slack", "gpulock")
     if vlm_cache_ratio is None:
@@ -630,25 +677,31 @@ def run_cpm_fpga(
     vram_mon.start()
     t_total0 = time.perf_counter()
 
-    from src.fpga_torch import FpgaDevice
+    fpga_dev = None
+    if not is_cpu_only:
+        from src.fpga_torch import FpgaDevice
 
-    fpga_dev = FpgaDevice(fpga_host, fpga_port, rx_fp16=False)
-    fpga_dev.ping()
+        fpga_dev = FpgaDevice(fpga_host, fpga_port, rx_fp16=rx_fp16)
+        fpga_dev.ping()
 
-    # Load HybridModel FIRST + empty_cache() so TurbMind reserves KV cache from lower free pool (-844 MB+!)
+    # Load HybridModel FIRST + empty_cache() so TurboMind reserves KV cache from lower free pool (-844 MB+!)
     if is_cuda_sidecar:
         hybrid_model, fpga_offload_rep = _init_slack_hybrid_models(
             lang="ch",
             inline_formula_enable=True,
             fpga_device=fpga_dev,
-            fpga_max_batch=4,
+            fpga_max_batch=fpga_max_batch,
             profile_name=offload_profile,
             precision=precision,
             max_ffn_blocks=max_ffn_blocks,
         )
     else:
         hybrid_model, fpga_offload_rep = _init_cpu_hybrid_models(
-            lang="ch", inline_formula_enable=True, fpga_device=fpga_dev
+            lang="ch",
+            inline_formula_enable=True,
+            fpga_device=fpga_dev,
+            precision=precision,
+            fpga_max_batch=fpga_max_batch,
         )
     gc.collect()
     if torch.cuda.is_available():
@@ -791,7 +844,8 @@ def run_cpm_fpga(
     t_sc.join()
 
     if worker_errors:
-        fpga_dev.close()
+        if fpga_dev is not None:
+            fpga_dev.close()
         vram_mon.stop()
         raise worker_errors[0]
 
@@ -800,41 +854,51 @@ def run_cpm_fpga(
     peak_mb = vram_mon.stop()
     clean_memory(get_device())
 
-    tel = fpga_dev.telemetry
-    ffn_fpga_calls = 0
-    ffn_host_calls = 0
-    if is_cuda_sidecar:
+    if fpga_dev is not None:
+        tel = fpga_dev.telemetry
+        ffn_fpga_calls = 0
+        ffn_host_calls = 0
         from src.fpga_torch import FusedFFN
         for mod in hybrid_model.mfr_model.model.decoder.model.decoder.modules():
             if isinstance(mod, FusedFFN):
                 ffn_fpga_calls += mod.fpga_calls
                 ffn_host_calls += mod.host_calls
-    fpga_stats = {
-        **fpga_offload_rep,
-        "johnson_schedule": use_johnson,
-        "gpu_lock": is_gpulock,
-        "ffn_fpga_calls": ffn_fpga_calls,
-        "ffn_host_calls": ffn_host_calls,
-        "total_ops": tel.total_ops,
-        "total_graph_ops": tel.total_graph_ops,
-        "total_batch_items": tel.total_batch_items,
-        "total_board_ms": round(tel.total_board_us / 1000.0, 2),
-        "total_wall_ms": round(tel.total_wall_ms, 2),
-        "eff_weight_bw_gbps": round(tel.eff_weight_bw_gbps, 3),
-        "eff_reuse_bw_gbps": round(tel.eff_reuse_bw_gbps, 3),
-        "equiv_q8_reuse_bw_gbps": round(tel.equiv_q8_reuse_bw_gbps, 3),
-        "total_tx_mb": round(tel.total_bytes_tx / (1024 ** 2), 3),
-        "total_rx_mb": round(tel.total_bytes_rx / (1024 ** 2), 3),
-    }
-    fpga_dev.close()
+        fpga_stats = {
+            **fpga_offload_rep,
+            "hw_version": fpga_dev.hw_version,
+            "rx_fp16": rx_fp16,
+            "johnson_schedule": use_johnson,
+            "gpu_lock": is_gpulock,
+            "ffn_fpga_calls": ffn_fpga_calls,
+            "ffn_host_calls": ffn_host_calls,
+            "total_ops": tel.total_ops,
+            "total_graph_ops": tel.total_graph_ops,
+            "total_batch_items": tel.total_batch_items,
+            "total_board_ms": round(tel.total_board_us / 1000.0, 2),
+            "total_wall_ms": round(tel.total_wall_ms, 2),
+            "eff_weight_bw_gbps": round(tel.eff_weight_bw_gbps, 3),
+            "eff_reuse_bw_gbps": round(tel.eff_reuse_bw_gbps, 3),
+            "equiv_q8_reuse_bw_gbps": round(tel.equiv_q8_reuse_bw_gbps, 3),
+            "total_tx_mb": round(tel.total_bytes_tx / (1024 ** 2), 3),
+            "total_rx_mb": round(tel.total_bytes_rx / (1024 ** 2), 3),
+        }
+        fpga_dev.close()
+    else:
+        fpga_stats = {"enabled": False, "profile": "cpu_parallel", "johnson_schedule": use_johnson}
 
     ordered_chunks = [timings_map[k] for k in sorted(timings_map)]
     doc_summaries.sort(key=lambda d: d.doc)
     vlm_busy_s = sum(c.s1_vlm_ms for c in ordered_chunks) / 1000.0
     duty_pct = (vlm_busy_s / exec_s * 100.0) if exec_s > 0 else 0.0
     mode_name = (
-        "cpm_gpulock_roofline_fpga" if is_gpulock
-        else ("cpm_slack_fpga" if is_cuda_sidecar else "cpm_3tier_fpga_torch")
+        "cpm_cpu_parallel" if is_cpu_only
+        else ("cpm_gpulock_roofline_fpga" if is_gpulock
+              else ("cpm_slack_fpga" if is_cuda_sidecar else "cpm_max_vram_fpga"))
+    )
+    sidecar_dev = (
+        "cpu_only_parallel" if is_cpu_only
+        else ("gpulock_cuda+pynq1_v6" if is_gpulock
+              else ("cuda_stream+pynq1_v6" if is_cuda_sidecar else "cpu+pynq1_v6"))
     )
     return PipelineRunReport(
         mode=mode_name,
@@ -849,8 +913,28 @@ def run_cpm_fpga(
         vlm_busy_s=round(vlm_busy_s, 3),
         vlm_duty_pct=round(duty_pct, 1),
         vlm_cache_ratio=vlm_cache_ratio,
-        sidecar_device="gpulock_cuda+pynq1_v4" if is_gpulock else ("cuda_stream+pynq1_v4" if is_cuda_sidecar else "cpu+pynq1_v4"),
+        sidecar_device=sidecar_dev,
         fpga_stats=fpga_stats,
         chunks=[asdict(c) for c in ordered_chunks],
         docs=[asdict(d) for d in doc_summaries],
+        peak_host_ram_mb=vram_mon.peak_host_ram_mb,
+        avg_cpu_pct=vram_mon.avg_cpu_pct,
+    )
+
+
+def run_cpm_cpu(
+    pdf_paths: list[Path],
+    out_root: Path,
+    chunk_size: int = 12,
+    vlm_cache_ratio: float = 0.50,
+    johnson_schedule: bool = True,
+) -> PipelineRunReport:
+    """Pure CPU-sidecar CPM parallel pipeline baseline (0 FPGA, 0 sidecar GPU VRAM)."""
+    return run_cpm_fpga(
+        pdf_paths=pdf_paths,
+        out_root=out_root,
+        chunk_size=chunk_size,
+        vlm_cache_ratio=vlm_cache_ratio,
+        offload_profile="cpu_parallel",
+        johnson_schedule=johnson_schedule,
     )
