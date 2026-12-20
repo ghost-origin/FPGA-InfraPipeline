@@ -34,6 +34,38 @@ from .exceptions import (
 )
 
 
+def _to_device_async(t: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if device.type == "cuda" and t.device.type == "cpu":
+        return t.pin_memory().to(device=device, dtype=dtype, non_blocking=True)
+    return t.to(device=device, dtype=dtype)
+
+
+def _clone_linear_fallback(
+    lin: nn.Linear, fallback_device: str | torch.device | None = "cpu"
+) -> nn.Linear:
+    dev = torch.device("cpu") if fallback_device is None else torch.device(fallback_device)
+    dt = torch.float32 if dev.type == "cpu" else lin.weight.dtype
+    fb = nn.Linear(int(lin.in_features), int(lin.out_features), bias=(lin.bias is not None), device=dev, dtype=dt)
+    with torch.no_grad():
+        fb.weight.copy_(lin.weight.detach().to(device=dev, dtype=dt))
+        if lin.bias is not None and fb.bias is not None:
+            fb.bias.copy_(lin.bias.detach().to(device=dev, dtype=dt))
+    for p in fb.parameters():
+        p.requires_grad_(False)
+    return fb.eval()
+
+
+def _run_module_cross_device(mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    first_p = next(mod.parameters(), None)
+    if first_p is None:
+        return mod(x)
+    t_dev, t_dt = first_p.device, first_p.dtype
+    if x.device == t_dev and x.dtype == t_dt:
+        return mod(x)
+    out = mod(x.detach().to(device=t_dev, dtype=t_dt))
+    return _to_device_async(out, x.device, x.dtype)
+
+
 class FpgaLinear(nn.Module):
     """Drop-in replacement for nn.Linear executing forward on PYNQ-Z2 v4 GEMM."""
 
@@ -202,6 +234,8 @@ class FusedFFN(nn.Module):
         residual: bool = False,
         fpga_max_batch: int | None = None,
         precision: str = "q8",
+        fallback_device: str | torch.device | None = "cpu",
+        fallback_on_error: bool = False,
     ) -> None:
         super().__init__()
         self.fpga_device = device
@@ -216,8 +250,11 @@ class FusedFFN(nn.Module):
         self.fc2_bias = fc2.bias is not None
         self.fpga_max_batch = fpga_max_batch
         self.precision = validate_precision(precision)
+        self.fallback_on_error = bool(fallback_on_error)
         self.fpga_calls = 0
         self.host_calls = 0
+        self.tripped = False
+        self.fallback_errors = 0
 
         h1, pad_in1, _, _ = device.load_weight(fc1.weight, fc1.bias, precision=self.precision)
         h2, _, _, orig_out2 = device.load_weight(fc2.weight, fc2.bias, precision=self.precision)
@@ -233,12 +270,15 @@ class FusedFFN(nn.Module):
             device.register_graph(self._ops, self.pad_in) if device.hw_version >= 4 else None
         )
         self._pool_epoch = device.pool_epoch
-        if fpga_max_batch is not None:
-            self._host_fc1: nn.Linear | None = fc1
-            self._host_fc2: nn.Linear | None = fc2
+        # Store CPU fallback layers in a plain tuple so nn.Module.parameters()
+        # and model.cuda() never pull fallback weights back into GPU VRAM.
+        if fpga_max_batch is not None or self.fallback_on_error:
+            self._host_fb: tuple[nn.Linear, nn.Linear] | None = (
+                _clone_linear_fallback(fc1, fallback_device),
+                _clone_linear_fallback(fc2, fallback_device),
+            )
         else:
-            self._host_fc1 = None
-            self._host_fc2 = None
+            self._host_fb = None
 
     def extra_repr(self) -> str:
         return (
@@ -256,44 +296,72 @@ class FusedFFN(nn.Module):
             return torch.nn.functional.relu(h)
         return h
 
+    def reset_circuit_breaker(self) -> None:
+        self.tripped = False
+
+    def _run_host_fallback(self, x: torch.Tensor) -> torch.Tensor:
+        assert self._host_fb is not None
+        fc1, fc2 = self._host_fb
+        fb_dev = fc1.weight.device
+        fb_dt = fc1.weight.dtype
+        x_in = x if (x.device == fb_dev and x.dtype == fb_dt) else x.detach().to(device=fb_dev, dtype=fb_dt)
+        with torch.no_grad():
+            h = self._run_host_act(fc1(x_in))
+            out = fc2(h)
+            if self.residual:
+                out = out + x_in
+        return _to_device_async(out, x.device, x.dtype)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.ndim < 1 or x.shape[-1] != self.in_features:
             raise FpgaShapeError(
                 f"Expected last dim {self.in_features}, got shape {tuple(x.shape)}"
             )
+        if self.tripped and self._host_fb is not None:
+            self.host_calls += 1
+            return self._run_host_fallback(x)
         orig_shape = x.shape
         x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         if (
             self.fpga_max_batch is not None
-            and self._host_fc1 is not None
-            and self._host_fc2 is not None
+            and self._host_fb is not None
             and x_2d.shape[0] > self.fpga_max_batch
         ):
             self.host_calls += 1
-            h = self._run_host_act(self._host_fc1(x))
-            out = self._host_fc2(h)
-            if self.residual:
-                out = out + x
-            return out
+            return self._run_host_fallback(x)
 
-        if self._pool_epoch != self.fpga_device.pool_epoch:
-            raise FpgaInvalidHandleError(
-                f"FusedFFN graph_id={self._graph_id} invalidated by reset_pool()"
-            )
-        self.fpga_calls += 1
-        if self._graph_id is not None:
-            out_2d = self.fpga_device.exec_reg_graph(
-                self._graph_id, x_2d, self.out_features, expected_epoch=self._pool_epoch
-            )
-        else:
-            out_2d = self.fpga_device.exec_graph(
-                ops=self._ops,
-                x_2d=x_2d,
-                in_f_pad=self.pad_in,
-                final_out_f=self.out_features,
-                expected_epoch=self._pool_epoch,
-            )
-        out = out_2d.to(device=x.device, dtype=x.dtype)
+        try:
+            if self._pool_epoch != self.fpga_device.pool_epoch:
+                raise FpgaInvalidHandleError(
+                    f"FusedFFN graph_id={self._graph_id} invalidated by reset_pool()"
+                )
+            self.fpga_calls += 1
+            if self._graph_id is not None:
+                out_2d = self.fpga_device.exec_reg_graph(
+                    self._graph_id, x_2d, self.out_features, expected_epoch=self._pool_epoch
+                )
+            else:
+                out_2d = self.fpga_device.exec_graph(
+                    ops=self._ops,
+                    x_2d=x_2d,
+                    in_f_pad=self.pad_in,
+                    final_out_f=self.out_features,
+                    expected_epoch=self._pool_epoch,
+                )
+        except (FpgaConnectionError, FpgaInvalidHandleError, FpgaError, OSError) as exc:
+            if self.fallback_on_error and self._host_fb is not None:
+                self.tripped = True
+                self.fallback_errors += 1
+                self.host_calls += 1
+                warnings.warn(
+                    f"FusedFFN graph_id={self._graph_id} tripped circuit breaker ({exc}); "
+                    "falling back to host",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return self._run_host_fallback(x)
+            raise
+        out = _to_device_async(out_2d, x.device, x.dtype)
         if len(orig_shape) == 1:
             return out.squeeze(0)
         if len(orig_shape) > 2:
@@ -439,7 +507,7 @@ class CompactSubgraph(nn.Module):
         self.tx_fp16 = bool(tx_fp16)
         self.exec_mode = exec_mode
         self.fpga_max_rows = fpga_max_rows
-        self._host_fallback = host_fallback
+        self._host_fb_box: tuple[nn.Module] | None = (host_fallback,) if host_fallback is not None else None
         self.fallback_on_error = bool(fallback_on_error)
         self.tripped = False
         self.fallback_errors = 0
@@ -588,6 +656,10 @@ class CompactSubgraph(nn.Module):
             f"exec_mode={self.exec_mode!r}, graph_id={self._graph_id}"
         )
 
+    @property
+    def _host_fallback(self) -> nn.Module | None:
+        return None if self._host_fb_box is None else self._host_fb_box[0]
+
     def reset_circuit_breaker(self) -> None:
         self.tripped = False
 
@@ -596,7 +668,7 @@ class CompactSubgraph(nn.Module):
             raise FpgaShapeError(f"Expected last dim {self.in_features}, got shape {tuple(x.shape)}")
         if self.tripped and self._host_fallback is not None:
             self.host_calls += 1
-            return self._host_fallback(x)
+            return _run_module_cross_device(self._host_fallback, x)
         orig_shape = x.shape
         x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         if (
@@ -605,7 +677,7 @@ class CompactSubgraph(nn.Module):
             and x_2d.shape[0] > self.fpga_max_rows
         ):
             self.host_calls += 1
-            return self._host_fallback(x)
+            return _run_module_cross_device(self._host_fallback, x)
         try:
             if self._pool_epoch != self.fpga_device.pool_epoch:
                 raise FpgaInvalidHandleError(
@@ -630,9 +702,9 @@ class CompactSubgraph(nn.Module):
                     RuntimeWarning,
                     stacklevel=2,
                 )
-                return self._host_fallback(x)
+                return _run_module_cross_device(self._host_fallback, x)
             raise
-        out = out_2d.to(device=x.device, dtype=x.dtype)
+        out = _to_device_async(out_2d, x.device, x.dtype)
         if len(orig_shape) == 1:
             return out.squeeze(0)
         if len(orig_shape) > 2:

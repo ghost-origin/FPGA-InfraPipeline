@@ -122,6 +122,7 @@ def offload_module(
     fpga_max_rows: int | None = None,
     tx_fp16: bool = False,
     fallback_on_error: bool = True,
+    fallback_device: str | torch.device | None = "cpu",
 ) -> OffloadReport:
     """Walk a PyTorch module and offload eligible Linear / FFN / MLP blocks to PYNQ-Z2.
 
@@ -155,17 +156,28 @@ def offload_module(
                 and (module_filter is None or module_filter(prefix, mod))
             ):
                 n_params = sum(p.numel() for p in mod.parameters())
+                est = sum(_est_packed_bytes(l.in_features, l.out_features, l.bias is not None, "q8") for l in lins)
                 if n_params >= min_params:
-                    fb = (
-                        copy.deepcopy(mod).eval()
-                        if (fpga_max_rows is not None or fallback_on_error)
-                        else None
-                    )
+                    if not _can_fit(est):
+                        report.skipped_cma_budget += 1
+                        return
+                    fb_dev = torch.device("cpu") if fallback_device is None else torch.device(fallback_device)
+                    fb_dt = torch.float32 if fb_dev.type == "cpu" else None
+                    fb = None
+                    if fpga_max_rows is not None or fallback_on_error:
+                        if keep_originals:
+                            fb = copy.deepcopy(mod).eval().to(device=fb_dev, dtype=fb_dt)
+                        else:
+                            fb_seq = nn.Sequential(*children).eval().to(device=fb_dev, dtype=fb_dt)
+                            for p in fb_seq.parameters():
+                                p.requires_grad_(False)
+                            fb = fb_seq
                     sg = CompactSubgraph.from_sequential(
                         mod, device=device, tx_fp16=tx_fp16,
                         fpga_max_rows=fpga_max_rows, host_fallback=fb,
                         fallback_on_error=fallback_on_error,
                     )
+                    used_bytes += est
                     report.compact_subgraphs += 1
                     report.offloaded_linear += len(lins)
                     report.params_offloaded += n_params
@@ -226,8 +238,12 @@ def offload_module(
                     if n_params >= min_params and _can_fit(est):
                         orig_act = mod.activation_fn
                         orig_drop = getattr(mod, "activation_dropout", None)
-                        ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch, precision=precision)
-                        if keep_originals or fpga_max_batch is not None:
+                        ffn = FusedFFN(
+                            fc1, fc2, device=device, act=act_name, residual=False,
+                            fpga_max_batch=fpga_max_batch, precision=precision,
+                            fallback_device=fallback_device, fallback_on_error=fallback_on_error,
+                        )
+                        if keep_originals:
                             mod._fpga_restore_info = {
                                 "kind": "mbart_ffn",
                                 "fc1": fc1,
@@ -268,8 +284,12 @@ def offload_module(
                     est += _est_packed_bytes(fc2.in_features, fc2.out_features, fc2.bias is not None, precision)
                     n_params = fc1.weight.numel() + fc2.weight.numel()
                     if n_params >= min_params and _can_fit(est):
-                        ffn = FusedFFN(fc1, fc2, device=device, act=act_name, residual=False, fpga_max_batch=fpga_max_batch, precision=precision)
-                        if keep_originals or fpga_max_batch is not None:
+                        ffn = FusedFFN(
+                            fc1, fc2, device=device, act=act_name, residual=False,
+                            fpga_max_batch=fpga_max_batch, precision=precision,
+                            fallback_device=fallback_device, fallback_on_error=fallback_on_error,
+                        )
+                        if keep_originals:
                             mod._fpga_restore_info = {
                                 "kind": "bert_ffn",
                                 "intermediate": mod.intermediate,
@@ -294,16 +314,28 @@ def offload_module(
             act_fn = mod.activation
             act_name = getattr(act_fn, "__name__", type(act_fn).__name__).lower()
             if act_name in ("silu", "gelu", "relu"):
+                est = _est_packed_bytes(mod.linear1.in_features, mod.linear1.out_features, mod.linear1.bias is not None, "q8")
+                est += _est_packed_bytes(mod.linear2.in_features, mod.linear2.out_features, mod.linear2.bias is not None, "q8")
+                if not _can_fit(est):
+                    report.skipped_cma_budget += 1
+                    return
+                n_tx_params = mod.linear1.weight.numel() + mod.linear2.weight.numel()
                 sg = _build_tx_ffn_subgraph(
-                    mod, device, act_name, fpga_max_rows, tx_fp16, fallback_on_error
+                    mod, device, act_name, fpga_max_rows, tx_fp16, fallback_on_error,
+                    fallback_device=fallback_device, keep_originals=keep_originals,
                 )
                 if keep_originals:
                     mod._fpga_restore_info = {"kind": "transformer_ffn", "forward": mod.__dict__.get("forward")}
+                else:
+                    mod.linear1 = nn.Identity()  # type: ignore[assignment]
+                    mod.linear2 = nn.Identity()  # type: ignore[assignment]
+                    mod.norm2 = nn.Identity()  # type: ignore[assignment]
                 mod._fpga_tx_ffn = sg
                 mod.forward = types.MethodType(_make_tx_ffn_fwd(sg, bool(mod.norm_first)), mod)
+                used_bytes += est
                 report.transformer_ffn_blocks += 1
                 report.offloaded_linear += 2
-                report.params_offloaded += mod.linear1.weight.numel() + mod.linear2.weight.numel()
+                report.params_offloaded += n_tx_params
                 report.layer_names.append(f"{prefix}:TransformerFFN({act_name})")
                 return
 
@@ -420,16 +452,29 @@ def _build_tx_ffn_subgraph(
     fpga_max_rows: int | None,
     tx_fp16: bool,
     fallback_on_error: bool = True,
+    fallback_device: str | torch.device | None = "cpu",
+    keep_originals: bool = True,
 ) -> CompactSubgraph:
     norm_first = bool(mod.norm_first)
     fb = None
     if fpga_max_rows is not None or fallback_on_error:
+        fb_dev = torch.device("cpu") if fallback_device is None else torch.device(fallback_device)
+        fb_dt = torch.float32 if fb_dev.type == "cpu" else None
+        ln2_fb = (copy.deepcopy(mod.norm2) if keep_originals else mod.norm2).eval().to(device=fb_dev, dtype=fb_dt)
+        l1_fb = (copy.deepcopy(mod.linear1) if keep_originals else mod.linear1).eval().to(device=fb_dev, dtype=fb_dt)
+        l2_fb = (copy.deepcopy(mod.linear2) if keep_originals else mod.linear2).eval().to(device=fb_dev, dtype=fb_dt)
+        act_fn = mod.activation
         class _HostTxFFN(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.norm2, self.linear1, self.linear2 = ln2_fb, l1_fb, l2_fb
             def forward(self, t: torch.Tensor) -> torch.Tensor:
                 if norm_first:
-                    return t + mod._ff_block(mod.norm2(t))
-                return mod.norm2(t + mod._ff_block(t))
-        fb = _HostTxFFN()
+                    return t + self.linear2(act_fn(self.linear1(self.norm2(t))))
+                return self.norm2(t + self.linear2(act_fn(self.linear1(t))))
+        fb = _HostTxFFN().eval()
+        for p in fb.parameters():
+            p.requires_grad_(False)
     if norm_first:
         return CompactSubgraph.from_pre_ln_ffn(
             mod.norm2, mod.linear1, mod.linear2, device=device, act=act_name,

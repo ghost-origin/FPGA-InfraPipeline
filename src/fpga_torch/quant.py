@@ -13,12 +13,34 @@ Q8_COMPACT_GROUP_SIZE = 16
 _TLS = threading.local()
 
 
-def _get_buf_cache() -> dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]]:
+def _get_buf_cache() -> dict[tuple[int, int], tuple[np.ndarray, ...]]:
     cache = getattr(_TLS, "buf_cache", None)
     if cache is None:
         cache = {}
         _TLS.buf_cache = cache
     return cache
+
+
+def _copy_tensor_to_cpu_f32(x: torch.Tensor) -> np.ndarray:
+    """Copy tensor to contiguous CPU float32 numpy without global CUDA sync."""
+    x_det = x.detach()
+    if not x_det.is_cuda:
+        return x_det.to(dtype=torch.float32).contiguous().numpy()
+    shape = tuple(x_det.shape)
+    pin_cache = getattr(_TLS, "pin_d2h_cache", None)
+    if pin_cache is None:
+        pin_cache = {}
+        _TLS.pin_d2h_cache = pin_cache
+    buf = pin_cache.get(shape)
+    if buf is None:
+        buf = torch.empty(shape, dtype=torch.float32, pin_memory=True)
+        if len(pin_cache) < 32:
+            pin_cache[shape] = buf
+    buf.copy_(x_det, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record(torch.cuda.current_stream(x_det.device))
+    ev.synchronize()
+    return buf.numpy()
 
 
 def pad_dim(dim: int, align: int) -> int:
@@ -129,15 +151,15 @@ def pack_weight_w4_4ch(weight: torch.Tensor) -> tuple[bytes, int, int]:
     return np.ascontiguousarray(row_packed).tobytes(), pad_in, pad_out
 
 
-def pack_input_q8_batch(x: torch.Tensor, pad_in: int) -> bytes:
-    """Quantize [B, in_f] activation batch on Host into contiguous Q8_0 bytes using cached buffers."""
+def pack_input_q8_view(x: torch.Tensor, pad_in: int) -> np.ndarray:
+    """Quantize [B, in_f] activation into cached contiguous uint8 buffer (zero tobytes copy)."""
     if x.ndim != 2:
         raise ValueError(f"Expected 2D input batch [B, K], got shape {tuple(x.shape)}")
     batch, in_f = int(x.shape[0]), int(x.shape[1])
     if in_f > pad_in:
         raise ValueError(f"Input width {in_f} exceeds padded weight width {pad_in}")
 
-    x_np = x.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
+    x_np = _copy_tensor_to_cpu_f32(x)
     n_groups, s_words, _ = q8_row_words(pad_in)
     s_bytes_len = s_words * 8
     row_bytes_len = s_bytes_len + pad_in
@@ -149,10 +171,13 @@ def pack_input_q8_batch(x: torch.Tensor, pad_in: int) -> bytes:
         pad_buf = np.zeros((batch, pad_in), dtype=np.float32)
         out_buf = np.zeros((batch, row_bytes_len), dtype=np.uint8)
         s_tmp = np.zeros((batch, s_words * 2), dtype=np.float32)
-        bufs = (pad_buf, out_buf, s_tmp)
+        work_grp = np.empty((batch, n_groups, Q8_GROUP_SIZE), dtype=np.float32)
+        max_abs = np.empty((batch, n_groups), dtype=np.float32)
+        inv_scales = np.empty((batch, n_groups), dtype=np.float32)
+        bufs = (pad_buf, out_buf, s_tmp, work_grp, max_abs, inv_scales)
         if len(buf_cache) < 64:
             buf_cache[key] = bufs
-    pad_buf, out_buf, s_tmp = bufs
+    pad_buf, out_buf, s_tmp, work_grp, max_abs, inv_scales = bufs
 
     if pad_in != in_f:
         pad_buf[:, :in_f] = x_np
@@ -162,17 +187,27 @@ def pack_input_q8_batch(x: torch.Tensor, pad_in: int) -> bytes:
         work = x_np
 
     x_grp = work.reshape(batch, n_groups, Q8_GROUP_SIZE)
-    max_abs = np.max(np.abs(x_grp), axis=2)
-    scales = np.where(max_abs > 0.0, max_abs / 127.0, 0.0).astype(np.float32)
-    inv_scales = np.where(scales > 0.0, 1.0 / np.where(scales > 0.0, scales, 1.0), 0.0).astype(np.float32)
-    q = np.clip(np.rint(x_grp * inv_scales[:, :, None]), -127.0, 127.0).astype(np.int8)
-
-    s_tmp[:, :n_groups] = scales
+    np.abs(x_grp, out=work_grp)
+    np.max(work_grp, axis=2, out=max_abs)
+    scales = s_tmp[:, :n_groups]
+    np.multiply(max_abs, np.float32(1.0 / 127.0), out=scales)
     if s_words * 2 != n_groups:
         s_tmp[:, n_groups:] = 0.0
+    nz = scales > 0.0
+    inv_scales.fill(0.0)
+    np.divide(1.0, scales, out=inv_scales, where=nz)
+    np.multiply(x_grp, inv_scales[:, :, None], out=work_grp)
+    np.rint(work_grp, out=work_grp)
+    np.clip(work_grp, -127.0, 127.0, out=work_grp)
+
     out_buf[:, :s_bytes_len] = s_tmp.view(np.uint8).reshape(batch, s_bytes_len)
-    out_buf[:, s_bytes_len:] = q.reshape(batch, pad_in).view(np.uint8)
-    return out_buf.tobytes()
+    out_buf[:, s_bytes_len:] = work_grp.astype(np.int8, copy=False).reshape(batch, pad_in).view(np.uint8)
+    return out_buf
+
+
+def pack_input_q8_batch(x: torch.Tensor, pad_in: int) -> bytes:
+    """Quantize [B, in_f] activation batch on Host into contiguous Q8_0 bytes."""
+    return pack_input_q8_view(x, pad_in).tobytes()
 
 
 def pack_weight_q8_g16(weight: torch.Tensor) -> tuple[bytes, int, int]:
