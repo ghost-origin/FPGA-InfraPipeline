@@ -718,7 +718,7 @@ def run_cpm_fpga(
         specs.sort(key=lambda s: (1 if s["vlm_ocr_enable"] else 0, -s["pages"]))
     total_pages = sum(s["pages"] for s in specs)
     q0: queue.Queue = queue.Queue(maxsize=2)
-    q1: queue.Queue = queue.Queue(maxsize=3)
+    q1: queue.Queue = queue.Queue(maxsize=8)
     worker_errors: list[BaseException] = []
     timings_map: dict[tuple[int, int], ChunkTiming] = {}
     timings_lock = threading.Lock()
@@ -750,7 +750,11 @@ def run_cpm_fpga(
 
     def _sidecar_worker():
         s5_docs: dict[int, object] = {}
-        sidecar_stream = None
+        sidecar_stream = (
+            torch.cuda.Stream(priority=0)
+            if (is_cuda_sidecar and not is_gpulock and torch.cuda.is_available())
+            else None
+        )
         try:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="s3_s4") as pool:
                 while True:
@@ -770,8 +774,6 @@ def run_cpm_fpga(
                                     batch_ratio=1, parallel_s3_s4=False, sidecar_pool=pool,
                                     timing=ct, cuda_stream=sidecar_stream,
                                 )
-                            if torch.cuda.is_available():
-                                torch.cuda.empty_cache()
                         else:
                             merged = vlm_out
 
@@ -802,7 +804,11 @@ def run_cpm_fpga(
                         doc_summaries.append(
                             _render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"])
                         )
-                        if torch.cuda.is_available():
+                        if (
+                            is_cuda_sidecar
+                            and torch.cuda.is_available()
+                            and torch.cuda.memory_reserved() > int(1.5 * (1024 ** 3))
+                        ):
                             torch.cuda.empty_cache()
         except BaseException as exc:
             worker_errors.append(exc)
@@ -829,13 +835,13 @@ def run_cpm_fpga(
         with timings_lock:
             timings_map[(di, ci)] = ct
         pils = [d["img_pil"] for d in imgs]
-        ct.t_s1_start = time.perf_counter() - t_exec0
         with gpu_lock, predictor_execution_guard(predictor):
+            ct.t_s1_start = time.perf_counter() - t_exec0
             if spec["vlm_ocr_enable"]:
                 vlm_out = predictor.batch_two_step_extract(images=pils)
             else:
                 vlm_out = predictor.batch_two_step_extract(images=pils, not_extract_list=not_extract_list)
-        ct.t_s1_end = time.perf_counter() - t_exec0
+            ct.t_s1_end = time.perf_counter() - t_exec0
         ct.s1_vlm_ms = (ct.t_s1_end - ct.t_s1_start) * 1000.0
         q1.put((di, ci, ws, we, imgs, vlm_out))
 
