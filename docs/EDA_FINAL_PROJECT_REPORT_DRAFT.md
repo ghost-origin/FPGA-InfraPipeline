@@ -208,7 +208,13 @@ flowchart LR
 
 ![图 3-4 MinerU 90 页全量三基线 GPU+CPU+FPGA 三端并行流水全景对比](figures/fig0_cpm_pipeline_dashboard.png)
 
-图 3-4 溯源标注：生成脚本为 [three_baselines_dashboard.html](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/three_baselines_dashboard.html)，数据源自 [bench_three_baselines_all.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_three_baselines_all.json) 与 [bench_b3_fpga_cpm_v6_q8opt.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_b3_fpga_cpm_v6_q8opt.json)。
+图 3-4 溯源标注：白底交互看板源码为 [three_baselines_dashboard.html](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/three_baselines_dashboard.html)，数据源自 [bench_three_baselines_all.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_three_baselines_all.json) 与 [bench_b3_fpga_cpm_v6_q8opt.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_b3_fpga_cpm_v6_q8opt.json)。
+
+围绕上述三端并行流水，PYNQ-Z2 FPGA 对 GPU 与 Host CPU 分别承担的卸载边界明确划分如下：
+
+1. **FPGA 直接分担的 GPU 工作**：将 `UniMERNet` 公式解码器最重的末两层 `layers.6` 与 `layers.7` 融合前馈块共 `4` 个 `768->3072->768` 线性层、`9.44 M` 参数以 `W4A8` 量化常驻至 `5.06 MB` 板载 CMA 并彻底释放原 GPU 权重；凡批量不大于 `4` 的公式解码调用全部由 PYNQ-Z2 独立完成，90 页实测承接 `634` 次融合前馈即 `1,268` 次矩阵算子且板端仅耗 `0.980 s`。配合零滞留卸载与低 `KV Cache` 比编排，整机峰值 VRAM 实降 `578.0 MB` 脱离 `8188 MB` 换页红线，进而保住对 CPU 极度敏感的 `PaddleOCR text_recognizer` 留在 GPU 并发执行。
+2. **FPGA 与异构调度共同分担的 Host CPU 工作**：若脱离 FPGA 强行用纯 CPU 卸载以换取 VRAM 安全，Host CPU 必须全盘承接版面检测、公式解码与纯 CPU `ocr_rec`，导致均值飙升至 `14.78` 核、主机 RAM 暴涨至 `5552.8 MB` 并触发百秒级反压。接入 FPGA 后，Host CPU 彻底免除重型神经网络推理，仅负责 `S0` 光栅化预取 `2.98 s`、有界队列调度、`fpga_torch` Q8 输入打包与极少量大批量回退以及 `S5/S6` 合并渲染 `3.65 s`，平均负载压低 `9.0x` 至 `1.64` 核且主机 RAM 实省 `1055.8 MB`。
+3. **RTX 4060 GPU 聚焦保留的核心工作**：主线程独占 TurboMind VLM 关键路径达成 `99.6%` 零气泡满载，同时利用释放出的显存余量在安全默认流上并发完成轻量 `S2`、未卸载的前 6 层解码器以及不足 `1 s` 即可收尾的 GPU 裁片 `ocr_rec`。
 
 ## 第四章 源程序与核心模块逻辑解释
 
@@ -487,7 +493,7 @@ sidecar_stream = None
 
 结合图 5-4 与图 5-5 的实测分布，可以得出四项边界清晰的工程结论：
 
-1. **脱离 FPGA 的纯 CPU 并行流水在 8 GB 显卡场景下工程不可行**：基线二虽释放了 `1700 MB` VRAM，但在 `94.29 s` 至 `215.63 s` 间产生 `121.34 s` 队列反压饿死与 `64.14 s` 尾阻塞，吃满 `14.78` 核并将主机 RAM 推高至 `5552.8 MB`，导致全局 `Slack Time = -185.8 s` 陷入永久负裕量。如图 5-5(a) 所示，即便将 GPU VLM 压缩 `60%`，纯 CPU 方案端到端耗时仍被锁死在 `339.3 s` 毫无收益。
+1. **脱离 FPGA 的纯 CPU 并行流水因两段式 OCR 剪刀差在工程上不可行**：基线二虽释放了 `1700 MB` VRAM，但被迫将整套辅模型全迁至 Host CPU。在分块级 `s4_ocr_ms` 检测阶段，基线二 CPU 耗时 `23.41 s` 尚与基线三的 `23.30` 至 `33.03 s` 处于同一量级；真正引爆崩盘的是文档收尾 `finalize_middle_json` 中的 `PaddleOCR text_recognizer` 图表与表格裁片识别，纯 CPU 推理较 GPU 慢约 `690` 倍，单篇 `03_gear_design_29p` 的 `93` 张裁片即产生高达两百余秒的收尾阻塞，全量 90 页累计造成 `121.34 s` 队列反压饿死与 `64.14 s` 尾阻塞，吃满 `14.78` 核并将主机 RAM 推高至 `5552.8 MB`，全局 `Slack Time = -185.8 s`。如图 5-5(a) 所示，即便将 GPU VLM 压缩 `60%`，纯 CPU 方案端到端耗时仍被锁死在 `339.3 s` 毫无收益；而基线三恰恰借助 FPGA 卸载与显存编排腾出的 `578.0 MB` 安全空间把 `ocr_rec` 稳妥留在 GPU 上，将该段收尾压降至不足 `1 s`。
 2. **单卡 FPGA v6 与零气泡调度达成满载协同与双维安全**：调度优化后全部 9 个分块从 `0.35 s` 至 `160.70 s` 实现严格零间隙无缝衔接，GPU VLM 占空比推升至 `99.6%`，执行耗时压降至 `160.935 s` 较串行快 `1.135x` 且较纯 CPU 快 `2.108x`，峰值 VRAM 压离红线 `578.0 MB` 且主机 RAM 为全场最低，单卡 `pynq1` 仅耗 `5.06 MB` CMA 便在板端 `0.980 s` 内完成 `1268` 次矩阵算子。
 3. **零气泡版 `Slack Time` 较基础版减少 `10.3 s` 的深层机制归因**：实测数据显示，升级至 `99.6%` 满载后，PYNQ-Z2 FPGA 板端自身耗时始终恒定在 `0.980 s` 未受任何扰动，而残留在 RTX 4060 默认 CUDA 流上的未卸载 `S3` 层与 `S4` 算子因失去原先 `3.45 s` 反压空档与分块清缓存间歇，全程与满载 VLM 迎头争抢 GPU SM 算力，导致 `S3 + S4` 净增 `22.9 s` 仅被 `S2` 省下的 `12.6 s` 部分抵消。这属于以富余非关键路径裕量换取 `3.22 s` 真实端到端加速的良性权衡，同时反向证实了 FPGA 物理独立算力域的抗争抢优势。
 4. **当前局限与双卡 8-FFN 压缩潜力边界**：受限于单卡仅卸载 2 层 `Transformer FFN` 及 Windows WDDM 默认流共享约束，当前单卡拐点位于 GPU VLM 压缩 `11.6%` 处如图 5-5(b) 所示。若接入第二块 PYNQ-Z2 并将 `UniMERNet` 全部 8 层 FFN 乃至阅读顺序层彻底剥离至物理隔离的 FPGA 域，辅模型侧车总耗时有望压低至 `72.0 s` 区间，正 `Slack Time` 将跃升至 `+88.3 s`，为未来 TurboMind VLM 量化与合批优化释放高达 `55.1%` 的端到端压缩潜能。
