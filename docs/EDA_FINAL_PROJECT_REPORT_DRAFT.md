@@ -22,11 +22,12 @@
    1. 3.1 总体异构协同系统架构框图
    2. 3.2 PL 第四版 `Q8_0/W4A8` 双模式硬件数据流框图
    3. 3.3 MinerU 三级异构并行流水时序框图与三基线实测全景
-4. 第四章 源程序与核心模块逻辑解释
-   1. 4.1 PL 第四版加速核顶层模块 `q8_gemv_accel`
-   2. 4.2 PL 硬件运行状态监测模块 `gemv_activity_led`
-   3. 4.3 PS 端零拷贝驱动与第六版张量服务模块
-   4. 4.4 主机侧算子库 `fpga_torch 0.7.0` 与 MinerU 异构流水调度模块
+4. 第四章 FPGA 核心硬件源程序与逻辑解释
+   1. 4.1 PL 第四版加速核硬件流水与混合资源映射
+   2. 4.2 综合生成底层 Verilog RTL 硬件微架构
+   3. 4.3 手写可综合 Verilog RTL 与 XDC 物理引脚约束
+   4. 4.4 Vivado Zynq-7020 硬件互联与面积优先综合脚本
+   5. 4.5 AXI-Lite 寄存器映射与软硬件协同接口概要
 5. 第五章 测试用例、测试目的与实测结果
    1. 5.1 硬件综合时序与片上资源验证
    2. 5.2 同板语言模型端到端 Decode 验证
@@ -216,59 +217,172 @@ flowchart LR
 2. **FPGA 与异构调度共同分担的 Host CPU 工作**：若脱离 FPGA 强行用纯 CPU 卸载以换取 VRAM 安全，Host CPU 必须全盘承接版面检测、公式解码与纯 CPU `ocr_rec`，导致均值飙升至 `14.78` 核、主机 RAM 暴涨至 `5552.8 MB` 并触发百秒级反压。接入 FPGA 后，Host CPU 彻底免除重型神经网络推理，仅负责 `S0` 光栅化预取 `2.98 s`、有界队列调度、`fpga_torch` Q8 输入打包与极少量大批量回退以及 `S5/S6` 合并渲染 `3.65 s`，平均负载压低 `9.0x` 至 `1.64` 核且主机 RAM 实省 `1055.8 MB`。
 3. **RTX 4060 GPU 聚焦保留的核心工作**：主线程独占 TurboMind VLM 关键路径达成 `99.6%` 零气泡满载，同时利用释放出的显存余量在安全默认流上并发完成轻量 `S2`、未卸载的前 6 层解码器以及不足 `1 s` 即可收尾的 GPU 裁片 `ocr_rec`。
 
-## 第四章 源程序与核心模块逻辑解释
+## 第四章 FPGA 核心硬件源程序与逻辑解释
 
-本章对应仓库完整受控源码，精选四个核心软硬件模块的关键代码并逐一说明其工作逻辑与接口定义。
+本章立足 FPGA 硬件工程实践，重点展示可编程逻辑端 PL 的核心硬件描述代码、综合生成的底层 Verilog RTL、手写 Verilog RTL 与 XDC 引脚约束以及 Vivado Block Design 系统互联脚本，软件层仅保留硬件寄存器映射与架构交互概要。
 
-### 4.1 PL 第四版加速核顶层模块 `q8_gemv_accel`
+### 4.1 PL 第四版加速核硬件流水与混合资源映射
 
-#### 4.1.1 核心接口与存储绑定代码
+#### 4.1.1 四通道五级 `DATAFLOW` 硬件流水与片上存储绑定
 
-源文件位于 `pynq/fpga/hls/q8_gemv_accel.hpp` 与 `pynq/fpga/hls/q8_gemv_accel.cpp`，顶层接口与片上存储绑定核心片段如下：
+源文件位于 [q8_gemv_accel.cpp](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/hls/q8_gemv_accel.cpp) 与 [q8_gemv_accel.hpp](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/hls/q8_gemv_accel.hpp)，单通道五级 `DATAFLOW` 硬件流水及四通道顶层接口约束如下：
 
 ```cpp
-extern "C" void q8_gemv_accel(
-    const ap_uint<64>* x_in, const ap_uint<64>* bias_in,
-    const ap_uint<64>* w0, const ap_uint<64>* w1,
-    const ap_uint<64>* w2, const ap_uint<64>* w3,
-    ap_uint<64>* y0, ap_uint<64>* y1, ap_uint<64>* y2, ap_uint<64>* y3,
-    int n, int rows_per_ch, int batch_size, int act_mode, int flags,
-    int* best_idx0, int* best_idx1, int* best_idx2, int* best_idx3
+template <int CH>
+static void run_channel_dataflow(
+    const ap_uint<64>* w_ch, ap_uint<64>* y_ch,
+    const float xs_local[MAX_BATCH][MAX_GROUPS],
+    const ap_uint<128> xq_local[MAX_BATCH][MAX_W_WORDS / 2],
+    const float bias_ch[MAX_BIAS_ROWS_CH],
+    int s_words, int w_words, int rows_per_ch, int batch_size,
+    int act_mode, int w4_mode, int has_bias, int out_q8,
+    int& br0, float& bv0, int& br1, float& bv1,
+    int& br2, float& bv2, int& br3, float& bv3
 ) {
-#pragma HLS INTERFACE m_axi port=w0 bundle=gmem0 offset=slave max_read_burst_length=256 num_read_outstanding=8
-#pragma HLS INTERFACE m_axi port=w1 bundle=gmem1 offset=slave max_read_burst_length=256 num_read_outstanding=8
-#pragma HLS INTERFACE m_axi port=w2 bundle=gmem2 offset=slave max_read_burst_length=256 num_read_outstanding=8
-#pragma HLS INTERFACE m_axi port=w3 bundle=gmem3 offset=slave max_read_burst_length=256 num_read_outstanding=8
-#pragma HLS INTERFACE s_axilite port=return bundle=control
-    float xs0[MAX_BATCH][MAX_GROUPS];
-#pragma HLS ARRAY_PARTITION variable=xs0 dim=1 complete
-#pragma HLS BIND_STORAGE variable=xs0 type=ram_2p impl=bram
-    ap_uint<128> xq0[MAX_BATCH][MAX_W_WORDS / 2];
-#pragma HLS ARRAY_PARTITION variable=xq0 dim=1 complete
-#pragma HLS BIND_STORAGE variable=xq0 type=ram_2p impl=bram
-    const int w4_mode  = (flags & 1);
-    const int has_bias = ((flags >> 1) & 1);
-    const int out_q8   = ((flags >> 2) & 1) && (act_mode != 2) && ((rows_per_ch & 31) == 0);
-    load_input_and_bias(x_in, bias_in, ...);
-    compute_all_channels(w0, w1, w2, w3, y0, y1, y2, y3, ...);
-    *best_idx0 = merge_4ch_best(rows_per_ch, br00, bv00, br10, bv10, br20, bv20, br30, bv30);
+#pragma HLS DATAFLOW
+    hls::stream<ap_uint<64>> w_strm("w_strm");
+#pragma HLS STREAM variable=w_strm depth=16
+    hls::stream<GrpPacket4> grp_strm("grp_strm");
+#pragma HLS STREAM variable=grp_strm depth=8
+    hls::stream<PairPacket> pair_strm("pair_strm");
+#pragma HLS STREAM variable=pair_strm depth=16
+    hls::stream<float> act_strm("act_strm");
+#pragma HLS STREAM variable=act_strm depth=16
+    const int total_words  = rows_per_ch * (s_words + w_words);
+    const int total_groups = rows_per_ch * (w4_mode ? (w_words >> 1) : (w_words >> 2));
+    read_weight_stream<CH>(w_ch, total_words, w_strm);
+    mac_dot_stage<CH>(w_strm, xs_local, xq_local, s_words, w_words, total_words, w4_mode, grp_strm);
+    fp32_reduce_stage<CH>(grp_strm, total_groups, batch_size, pair_strm);
+    act_and_bias_stage<CH>(pair_strm, bias_ch, rows_per_ch, batch_size, act_mode, has_bias, act_strm);
+    output_writer_stage<CH>(act_strm, rows_per_ch, batch_size, act_mode, out_q8, y_ch,
+                            br0, bv0, br1, bv1, br2, bv2, br3, bv3);
 }
 ```
 
-#### 4.1.2 工作逻辑解释
+#### 4.1.2 `Q8_0/W4A8` 位切片硬件点积与 DSP/Fabric 混合映射源码
 
-1. 启动解析阶段：核收到 `AXI-Lite` 启动信号后解析 `flags` 位域，确定权重格式为 `Q8_0` 或 `W4A8`、是否叠加片上 Bias 及是否开启组 32 流式输出重量化 `out_q8`。
-2. 激活预装阶段：`load_input_and_bias` 将最多 4 路激活加载至四份片上双口 BRAM，并对批量维完全分区，保障每拍 4 路并行读取零端口冲突。
-3. 四通道流式并行阶段：`compute_all_channels` 驱动四个对称 `DATAFLOW` 通道，按 256 拍 `AXI Burst` 流式读权重并完成 32 路整型点积、`ap_fixed<36, 16>` 单周期累加、Bias 叠加及 256 项 PWL LUT 激活，按模式写回 DDR3 或归并输出四路最大索引。
+为在 Zynq-7020 仅 220 个 DSP48E1 预算下实现 `B = 4` 四通道双模式 `II = 1` 满速乘加，硬件描述显式通过 `#pragma HLS BIND_OP` 将低 8 路绑定至 DSP48E1、将 `W4A8` 高 8 路 `INT4 x INT8` 卸载至 LUT Fabric，并以纯位切片定点查表实现片上 GELU 与 SiLU 激活：
 
-#### 4.1.3 模块接口与参数内容解释
+```cpp
+// 显式硬件原语绑定：低 8 路映射 DSP48E1，W4A8 高 8 路卸载至 LUT 逻辑
+inline ap_int<16> mul8_dsp(ap_int<8> a, ap_int<8> b) {
+#pragma HLS INLINE
+    ap_int<16> r = a * b;
+#pragma HLS BIND_OP variable=r op=mul impl=dsp
+    return r;
+}
+inline ap_int<16> mul4x8_fab(ap_int<4> a, ap_int<8> b) {
+#pragma HLS INLINE
+    ap_int<12> p = a * b;
+#pragma HLS BIND_OP variable=p op=mul impl=fabric
+    return static_cast<ap_int<16>>(p);
+}
 
-1. 数据端口 `w0` 至 `w3` 与 `y0` 至 `y3` 分别绑定四个独立 AXI Master 组，在 Vivado 中一一直连 Zynq PS 的 `S_AXI_HP0` 至 `S_AXI_HP3`，实现四路并行无竞争访存。
-2. 控制寄存器位于基地址 `0x43C00000`，其中 `n` 为 32 对齐输入宽上限 5120，`rows_per_ch` 为单通道行数，`batch_size` 取 1 至 4，`act_mode` 支持线性、ReLU、Argmax、GELU 与 SiLU 五种模式。
+// mac_dot_stage 核心循环：每拍读 64 位权重，同步驱动 B=4 路激活并行点积
+DOT_FLAT: for (int idx = 0; idx < total_words; ++idx) {
+#pragma HLS PIPELINE II=1
+    ap_uint<64> word = w_strm.read();
+    BATCH_MAC: for (int b = 0; b < MAX_BATCH; ++b) {
+#pragma HLS UNROLL
+        ap_uint<128> x128 = xq_local[b][pw];
+        for (int k = 0; k < 8; ++k) {
+#pragma HLS UNROLL
+            a_lo[k] = w4_mode ? static_cast<ap_int<8>>(ap_int<4>(word.range(4*k+3, 4*k)))
+                              : ap_int<8>(word.range(8*k+7, 8*k));
+            a_hi[k] = w4_mode ? ap_int<4>(word.range(32+4*k+3, 32+4*k)) : ap_int<4>(0);
+        }
+        // 低 8 路走 mul8_dsp(a_lo, x_lo64)，高 8 路走 mul4x8_fab(a_hi, x_hi64)
+        ap_int<20> sum16 = w4_mode ? ap_int<20>(sum_lo + sum_hi) : ap_int<20>(sum_lo);
+        grp_dot[b] = (sub == 0) ? ap_int<22>(sum16) : ap_int<22>(grp_dot[b] + sum16);
+    }
+}
+```
 
-### 4.2 PL 硬件运行状态监测模块 `gemv_activity_led`
+#### 4.1.3 硬件微架构与综合约束解释
 
-#### 4.2.1 手写 Verilog RTL 源码
+1. 五级 `DATAFLOW` 与跨级硬件 FIFO：`run_channel_dataflow` 通过 `#pragma HLS DATAFLOW` 将权重读取、并行点积、定点缩放规约、偏置查表激活与结果写回拆分为五个并发硬件进程，其间以深度 `8` 至 `16` 的 `hls::stream` 硬件 FIFO 衔接，彻底消除矩阵行切换气泡。
+2. 混合 DSP 与 Fabric 算力分配：每通道 4 路批量同时展开 8 个 `INT8 x INT8` 乘加映射到 DSP48E1，而 `W4A8` 高半字 8 路窄位宽 `INT4 x INT8` 乘法定向绑定至 LUT，成功把 4 通道总 DSP 占用精准压入 `212 / 220` 即 `96.36%`。
+3. 零浮点反馈回路与四路 AXI-HP 绑定：规约级采用 `ap_fixed<36, 16>` 单周期定点累加器达成严格 `II = 1 Pipeline`；顶层 `q8_gemv_accel` 将 `w0..w3` 与 `y0..y3` 分别绑定至 `gmem0..gmem3` 四个独立 64 位 `AXI-Master` 端口，配置 `max_read_burst_length = 256` 与 `num_read_outstanding = 8`，并把四份激活缓冲 `xq0..xq3` 与 `xs0..xs3` 在批量维完全分区绑定至双口 BRAM。
+
+### 4.2 综合生成底层 Verilog RTL 硬件微架构
+
+Vitis HLS 综合生成的 IP 核 [q8_gemv_ip.zip](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/hls/export/q8_gemv_ip.zip) 包含 `151` 个可综合 Verilog RTL 模块。本节选取直接体现 Zynq-7020 硬件资源映射与总线握手的三个核心综合 RTL 片段说明底层电路实现。
+
+#### 4.2.1 DSP48E1 三级流水乘加与 `use_dsp="no"` LUT 乘法器 RTL
+
+源自 `hdl/verilog/q8_gemv_accel_mac_muladd_8s_8s_16s_17_4_1.v` 与 `hdl/verilog/q8_gemv_accel_mul_8s_4s_12_1_1.v`：
+
+```verilog
+// 1. 综合映射至 Zynq-7020 DSP48E1 硬核的三级流水有符号乘加器 RTL
+module q8_gemv_accel_mac_muladd_8s_8s_16s_17_4_1_DSP48_0(
+    input  wire        clk, rst, ce,
+    input  wire [7:0]  in0, in1,
+    input  wire [15:0] in2,
+    output wire [16:0] dout
+);
+    wire signed [24:0] a = $signed(in0);
+    wire signed [17:0] b = $signed(in1);
+    wire signed [47:0] c = $signed(in2);
+    reg  signed [24:0] a_reg;
+    reg  signed [17:0] b_reg;
+    reg  signed [42:0] m_reg;
+    reg  signed [47:0] p_reg;
+    always @(posedge clk) begin
+        if (ce) begin
+            a_reg <= a;
+            b_reg <= b;
+            m_reg <= a_reg * b_reg;
+            p_reg <= m_reg + c;
+        end
+    end
+    assign dout = p_reg[16:0];
+endmodule
+
+// 2. 显式禁止 DSP 综合属性，强制将 W4A8 窄位宽乘法映射至 LUT Fabric
+(* use_dsp = "no" *) module q8_gemv_accel_mul_8s_4s_12_1_1 #(
+    parameter din0_WIDTH = 8, parameter din1_WIDTH = 4, parameter dout_WIDTH = 12
+)(
+    input  wire [din0_WIDTH-1:0]  din0,
+    input  wire [din1_WIDTH-1:0]  din1,
+    output wire [dout_WIDTH-1:0]  dout
+);
+    assign dout = $signed(din0) * $signed(din1);
+endmodule
+```
+
+#### 4.2.2 AXI4-Lite 控制接口写事务有限状态机 RTL
+
+源自 `hdl/verilog/q8_gemv_accel_control_s_axi.v`，实现 PS 端经由 `M_AXI_GP0` 配置加速核物理基址与启动信号的 AXI4-Lite 三态握手状态机：
+
+```verilog
+localparam WRIDLE = 2'd0, WRDATA = 2'd1, WRRESP = 2'd2, WRRESET = 2'd3;
+assign AWREADY = (wstate == WRIDLE);
+assign WREADY  = (wstate == WRDATA);
+assign BVALID  = (wstate == WRRESP);
+assign BRESP   = 2'b00; // OKAY
+
+always @(posedge ACLK) begin
+    if (ARESET)       wstate <= WRRESET;
+    else if (ACLK_EN) wstate <= wnext;
+end
+always @(*) begin
+    case (wstate)
+        WRIDLE: wnext = AWVALID           ? WRDATA : WRIDLE;
+        WRDATA: wnext = WVALID            ? WRRESP : WRDATA;
+        WRRESP: wnext = (BREADY & BVALID) ? WRIDLE : WRRESP;
+        default: wnext = WRIDLE;
+    endcase
+end
+```
+
+#### 4.2.3 底层 Verilog 硬件映射机制解释
+
+1. DSP48E1 三级流水寄存器吸收：综合器自动将 `a_reg`、`b_reg`、乘法级 `m_reg` 与 48 位累加输出 `p_reg` 全部吸收至单个 `DSP48E1` 硬核内部寄存器链，使 `100 MHz` 关键路径无需跨越外部布线，直接保障 `+0.435 ns` 建立时间裕量。
+2. `(* use_dsp = "no" *)` 混合布线与 AXI4-Lite 确定性握手：`W4A8` 高 8 路 `8s x 4s` 乘法器通过综合属性强制映射至 Slice LUT，突破 220 个 DSP 上限；`control_s_axi` 写状态机严格按 `AW`、`W`、`B` 三通道握手，确保 PS 侧高频配置 `0x43C00000` 控制寄存器零丢失。
+
+### 4.3 手写可综合 Verilog RTL 与 XDC 物理引脚约束
+
+#### 4.3.1 手写 Verilog RTL 源码 `gemv_activity_led.v` 与 XDC 约束 `pynq_z2.xdc`
 
 源文件位于 `pynq/fpga/rtl/gemv_activity_led.v`，完整可综合 RTL 代码如下：
 
@@ -317,109 +431,79 @@ module gemv_activity_led #(
 endmodule
 ```
 
-#### 4.2.2 工作逻辑解释
+配套物理引脚约束文件位于 [pynq_z2.xdc](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/constraints/pynq_z2.xdc)，将四路状态输出绑定至 PYNQ-Z2 板载 `LVCMOS33` 管脚：
 
-1. 时钟心跳分频逻辑：在 100 MHz 主时钟 `aclk` 下通过 27 位计数器每计数 50,000,000 拍翻转一次 `hb_led`，在板载指示灯 LD0 上形成稳定的 1 Hz 心跳闪烁，直观确认比特流烧录成功且 PL 时钟树正常工作。
-2. 硬件中断上升沿检测与脉宽展宽逻辑：利用单拍寄存 `irq_prev` 捕获 `q8_gemv_accel` 完成中断 `kernel_irq` 的上升沿。由于单次矩阵运算仅耗时百微秒至毫秒级，人眼无法分辨微秒级脉冲，因此模块将每次上升沿展宽为 150 ms 有效高电平点亮 LD1，同时令 5 位调用计数器 `call_cnt` 加 1。
-
-#### 4.2.3 端口与物理约束内容解释
-
-1. 物理引脚绑定位于 `pynq/fpga/constraints/pynq_z2.xdc`，将 `led[0]` 至 `led[3]` 绑定至 PYNQ-Z2 板载四颗绿色指示灯管脚。
-2. `led[2]` 与 `led[3]` 分别输出 `call_cnt[0]` 与 `call_cnt[4]`，用于实时观察单次推理调用与每 16 次核调用的硬件吞吐节拍，为实机答辩演示提供可观测硬件证据。
-
-### 4.3 PS 端零拷贝驱动与第六版张量服务模块
-
-#### 4.3.1 核心顺序写与 NEON 无分支半精度代码
-
-源文件位于 `pynq/src/cpp_engine/fpga_gemv_driver.hpp` 与 `pynq/src/cpp_engine/tensor_server.cpp`，第六版核心优化片段如下：
-
-```cpp
-// 按样本行 64 位顺序回填 out_q8 输出至非缓存输入槽位
-void stage_q8_output_to_x_slot(int y_slot, int x_slot, int d, int batch_size) {
-    const int num_grps_ch = d >> 7, s_words = d >> 6, x_stride = s_words + (d >> 3);
-    const size_t y_ch_words = static_cast<size_t>(num_grps_ch) * batch_size * 5u;
-    const uint64_t* y_base = reinterpret_cast<const uint64_t*>(y_slot_ptr(y_slot));
-    uint64_t* x_base = x_slot_ptr(x_slot);
-    for (int b = 0; b < batch_size; ++b) {
-        uint64_t* xrow = x_base + static_cast<size_t>(b) * x_stride;
-        uint32_t s_lo = 0u;
-        int gg = 0;
-        for (int ch = 0; ch < 4; ++ch) {
-            const uint64_t* yc = y_base + static_cast<size_t>(ch) * y_ch_words;
-            for (int grp = 0; grp < num_grps_ch; ++grp, ++gg) {
-                const uint32_t s = static_cast<uint32_t>(yc[(static_cast<size_t>(grp) * batch_size + b) * 5u]);
-                if ((gg & 1) == 0) s_lo = s;
-                else xrow[gg >> 1] = static_cast<uint64_t>(s_lo) | (static_cast<uint64_t>(s) << 32);
-            }
-        }
-        uint64_t* qdst = xrow + s_words;
-        for (int ch = 0; ch < 4; ++ch) {
-            const uint64_t* yc = y_base + static_cast<size_t>(ch) * y_ch_words;
-            for (int grp = 0; grp < num_grps_ch; ++grp, qdst += 4) {
-                const uint64_t* src = yc + (static_cast<size_t>(grp) * batch_size + b) * 5u;
-                qdst[0] = src[1]; qdst[1] = src[2]; qdst[2] = src[3]; qdst[3] = src[4];
-            }
-        }
-    }
-}
-
-// 适配 Cortex-A9 NEONv1 的 12 条无分支 FP32 转 FP16 向量转换
-static inline uint16x4_t f32x4_to_f16x4(float32x4_t vf) {
-    uint32x4_t x = vreinterpretq_u32_f32(vf);
-    uint32x4_t sign = vshrq_n_u32(vandq_u32(x, vdupq_n_u32(0x80000000u)), 16);
-    uint32x4_t absx = vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu));
-    uint32x4_t norm = vshrq_n_u32(vaddq_u32(vsubq_u32(absx, vdupq_n_u32(0x38000000u)), vdupq_n_u32(0x00001000u)), 13);
-    uint32x4_t mag = vbslq_u32(vcltq_u32(absx, vdupq_n_u32(0x38800000u)), vdupq_n_u32(0u), norm);
-    mag = vbslq_u32(vcgeq_u32(absx, vdupq_n_u32(0x477FE000u)), vdupq_n_u32(0x7BFFu), mag);
-    mag = vbslq_u32(vcgtq_u32(absx, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0x7E00u), mag);
-    return vmovn_u32(vorrq_u32(sign, mag));
-}
+```tcl
+set_property -dict { PACKAGE_PIN R14 IOSTANDARD LVCMOS33 } [get_ports { led[0] }]
+set_property -dict { PACKAGE_PIN P14 IOSTANDARD LVCMOS33 } [get_ports { led[1] }]
+set_property -dict { PACKAGE_PIN N16 IOSTANDARD LVCMOS33 } [get_ports { led[2] }]
+set_property -dict { PACKAGE_PIN M14 IOSTANDARD LVCMOS33 } [get_ports { led[3] }]
 ```
 
-#### 4.3.2 工作逻辑解释
+#### 4.3.2 工作逻辑与时序引脚约束解释
 
-1. 线性 64 位顺序写合并：上一层 PL 输出的 `out_q8` 位于缓存输出槽位，`stage_q8_output_to_x_slot` 按样本行顺序先将相邻两组 32 位缩放因子拼装为 64 位字写入，再顺序拷贝全部整型权重块，充分触发非缓存 CMA 总线的 Write-Combining 写合并突发。
-2. 融合解交织与无分支半精度写出：当上位机开启 `rx_fp16` 时，`untile_and_postprocess_f16` 在 `vld4q_f32` 解交织后直接于 NEON 寄存器内完成 IEEE FP16 转换并写出，消除二次内存扫描，并与下一分块 PL DMA 重叠执行后通过 `sendmsg` 合并头体一次回传。
-3. 流式收包与紧凑子图链式直通：大批量输入超过 16 KB 时，`StreamTileReceiver` 在另一核心按 4 行分块异步收包并与 PL 计算重叠；`CompactGraphEngine` 自动识别连续线性层并激活 `W4A8` 与片上 `out_q8` 硬件重量化链式直通。
+1. 时钟心跳分频与上升沿脉宽展宽：在 Zynq `FCLK_CLK0 = 100.000 MHz` 约束时钟域下，27 位分频器驱动 `LD0` 以 `1 Hz` 闪烁确认比特流与时钟树就绪；单拍寄存 `irq_prev` 捕获 `q8_gemv_accel` 完成中断 `kernel_irq` 的上升沿，将微秒级中断展宽为 `150 ms` 可视脉冲点亮 `LD1`，并驱动 5 位计数器 `call_cnt` 在 `LD2` 与 `LD3` 输出单次调用与每 16 次调用节拍。
+2. 物理管脚电平约束：`pynq_z2.xdc` 显式锁定 `R14`、`P14`、`N16`、`M14` 四颗板载指示灯管脚及 `3.3 V LVCMOS33` 电平标准，保障实机运行与答辩演示阶段可直接观测 PL 硬件吞吐活动。
 
-#### 4.3.3 第六版协议与指令内容解释
+### 4.4 Vivado Zynq-7020 硬件互联与面积优先综合脚本
 
-协议定义位于 `pynq/src/cpp_engine/tensor_protocol.hpp`，保持 24 字节定长请求头与 16 字节响应头向后兼容。核心指令涵盖连接探测 `TCMD_PING`、能力查询 `TCMD_QUERY_CAPS`、池重置 `TCMD_RESET_POOL`、`Q8_0/W4A8` 双模式权重加载 `TCMD_LOAD_WEIGHT`、持久化图注册与执行 `TCMD_REGISTER_GRAPH` 及 `TCMD_EXEC_REG_GRAPH`，以及紧凑子图执行 `TCMD_EXEC_COMPACT_GRAPH`。
+#### 4.4.1 Zynq PS7 四路 `AXI-HP` 总线互联与面积优化综合 Tcl 源码
 
-### 4.4 主机侧算子库 `fpga_torch 0.7.0` 与 MinerU 异构流水调度模块
+源文件位于 [build_bitstream.tcl](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/vivado/build_bitstream.tcl)，完整描述 Zynq-7020 处理系统硬核配置、四路独立 64 位 `SmartConnect` 高性能直连、中断挂接、确定性 `0x43C00000` 地址分配以及面积优先布局布线策略：
 
-#### 4.4.1 `fpga_torch` 核心透明卸载、零泄漏复用与流水调度代码
+```tcl
+# 1. Zynq-7000 PS7 配置：100 MHz 主时钟、16 位 525 MHz DDR3 及四路 64 位 S_AXI_HP0..3
+create_bd_cell -type ip -vlnv xilinx.com:ip:processing_system7:5.5 ps7
+set_property -dict [list \
+    CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ {100} \
+    CONFIG.PCW_USE_M_AXI_GP0 {1} \
+    CONFIG.PCW_USE_S_AXI_HP0 {1} CONFIG.PCW_S_AXI_HP0_DATA_WIDTH {64} \
+    CONFIG.PCW_USE_S_AXI_HP1 {1} CONFIG.PCW_S_AXI_HP1_DATA_WIDTH {64} \
+    CONFIG.PCW_USE_S_AXI_HP2 {1} CONFIG.PCW_S_AXI_HP2_DATA_WIDTH {64} \
+    CONFIG.PCW_USE_S_AXI_HP3 {1} CONFIG.PCW_S_AXI_HP3_DATA_WIDTH {64} \
+    CONFIG.PCW_UIPARAM_DDR_BUS_WIDTH {16 Bit} CONFIG.PCW_UIPARAM_DDR_FREQ_MHZ {525} \
+] [get_bd_cells ps7]
 
-源文件位于 `src/fpga_torch/nn.py`、`src/fpga_torch/functional.py`、`src/fpga_torch/offload.py` 与 `src/mdtrans_pipe/cpm_pipeline.py`，核心卸载、无状态句柄复用及三级流水控制逻辑如下：
+# 2. 四通道独立 64 位 SmartConnect 零竞争桥接至 PS S_AXI_HP0..3
+for {set ch 0} {$ch < 4} {incr ch} {
+    create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 smc_hp${ch}
+    connect_bd_intf_net [get_bd_intf_pins gemv0/m_axi_gmem${ch}] [get_bd_intf_pins smc_hp${ch}/S00_AXI]
+    connect_bd_intf_net [get_bd_intf_pins smc_hp${ch}/M00_AXI]   [get_bd_intf_pins ps7/S_AXI_HP${ch}]
+}
 
-```python
-# 1. 透明卸载 UniMERNet 解码器融合 FFN，释放原 GPU 权重且回退副本仅驻留 CPU
-dec_rep = offload_module(
-    dec_core, fpga_device, min_params=65536, fuse_ffn=True,
-    only_fused_ffn=True, max_ffn_blocks=max_ffn_blocks, max_cma_mb=98.0,
-    fpga_max_batch=4, precision="w4", fallback_device="cpu", keep_originals=False,
-)
-
-# 2. 函数式接口按 (d_out, d_in, precision) 复用临时 CMA 句柄实现 0 B 泄漏
-handle = device._get_or_alloc_ephemeral_handle(d_out, d_in, precision, packed_w)
-out = device.exec_linear(handle, x_q8_buf, batch_size=B, act_mode=act_mode)
-
-# 3. MinerU CPM 三级并行流水：安全默认流 + 有界队列 q0=2/q1=8 + 文档级显存门控
-q0, q1 = queue.Queue(maxsize=2), queue.Queue(maxsize=8)
-sidecar_stream = None
-# 主线程持续消费 q0 专攻 S1 GPU VLM；后台辅模型线程异步推进 S2->S3(FPGA)->S4->S5/S6
+# 3. 挂载手写 Verilog LED 模块、锁定控制基址 0x43C00000 并执行面积优先综合布局布线
+create_bd_cell -type module -reference gemv_activity_led led_mon0
+connect_bd_net [get_bd_pins gemv0/interrupt] [get_bd_pins led_mon0/kernel_irq]
+set_property offset 0x43C00000 $ctrl_seg
+set_property strategy Flow_AreaOptimized_high [get_runs synth_1]
+set_property STEPS.OPT_DESIGN.ARGS.DIRECTIVE ExploreArea [get_runs impl_1]
 ```
 
-#### 4.4.2 工作逻辑解释
+#### 4.4.2 硬件系统集成与面积优先综合策略解析
 
-1. 零显存滞留透明卸载与自适应路由：`offload_module` 扫描网络并将成对线性层按 `W4A8` 打包注册为板端持久化图，原地替换为 `FusedFFN`；批量不超过 `fpga_max_batch` 时走千兆网口与 PL 硬件，超限时路由至 CPU 回退分支。回退权重封装在普通元组内而不注册为子模块，防止 `.cuda()` 误将权重拉回显存。
-2. 零全局同步打包、临时句柄复用与熔断：`quant.py` 复用线程局部 Pinned Memory 并在当前 CUDA 流记录事件完成非阻塞拷贝；`functional.py` 维护按形状与精度键索引的临时句柄池实现 `0 B` 泄漏；遇断线或协议异常时触发 `Circuit-Breaker` 无缝接管 CPU FP32，并用 `pool_epoch` 防止误用过期句柄。
-3. 通用扩展与异构流水调度：`fpga_torch` 另含 `CompactSubgraph` 16 维对齐硬件链式直通、`FpgaLinearAutograd` STE 反向传播及纯主机子包 `fpga_torch.pipeline 0.7.0`；`cpm_pipeline.py` 将 `q1` 扩至 8 消除反压，并将清缓存改为文档收尾且 PyTorch 保留缓存超过 `1.5 GiB` 时按需触发。
+1. 四路物理隔离的 `AXI-HP` 直连拓扑：脚本文档为 `gemv0` 的四个 64 位主端口 `m_axi_gmem0` 至 `m_axi_gmem3` 分别实例化独立的一对一 `SmartConnect` 并直连 Zynq PS7 的 `S_AXI_HP0` 至 `S_AXI_HP3`，避免共享交叉开关带来的仲裁阻塞，配合 16 位 `525 MHz` DDR3 与 `100 MHz` 同步时钟域实测跑出 `89.0%` 物理读带宽。
+2. 面积优先综合收敛策略：针对第四版核高密度布线需求，显式开启 `Flow_AreaOptimized_high` 综合策略与 `ExploreArea` 优化指令，在最终布局布线中将 Slice LUT 从 HLS 估算的 `81.71k` 压缩至实测 `39,870` 即 `74.94%`，顺利实现 `0 / 146,699` 零时序违例收敛。
 
-#### 4.4.3 模块接口与内容解释
+### 4.5 AXI-Lite 寄存器映射与软硬件协同接口概要
 
-1. `fpga_torch 0.7.0` 公开核心类涵盖 `FpgaDevice`、`CapsInfo`、`FutureTensor`、`FpgaLinear`、`FusedFFN`、`CompactSubgraph`、`FpgaGRU`、`FpgaLayerNorm`、`functional`、`FpgaLinearAutograd`、`offload_module`、`restore_module` 及纯主机原语子包 `fpga_torch.pipeline`。
-2. `cpm_pipeline.py` 暴露统一评测入口 `run_baseline`、`run_cpm_cpu` 与 `run_cpm_fpga`，共享一致的文档规划、分块切分与 Markdown 渲染逻辑，仅对执行拓扑与硬件后端做单变量切换。
+#### 4.5.1 `0x43C00000` 硬件控制寄存器映射表
+
+依据综合导出的硬件头文件 [xq8_gemv_accel_hw.h](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/hls/export/xq8_gemv_accel_hw.h)，PS 端驱动直接通过内存映射 I/O 读写以下物理偏移地址即可完成零拷贝硬件触发：
+
+| 物理偏移地址 | 寄存器名 | 位宽与方向 | 硬件功能定义 |
+| :--- | :--- | :---: | :--- |
+| `0x00 / 0x04 / 0x08` | `AP_CTRL / GIE / IER` | `32-bit R/W` | 控制 `ap_start`、`ap_done`、`ap_idle` 状态位与完成中断使能 |
+| `0x10 / 0x1c` | `X_IN / BIAS_IN` | `64-bit R/W` | 指向板载 DDR3 CMA 非缓存激活槽位与偏置池物理基址 |
+| `0x28 ~ 0x4c` | `W0 ~ W3` | `4 x 64-bit R/W` | 四通道分条权重在 100 MB CMA 权重池中的物理起始地址 |
+| `0x58 ~ 0x7c` | `Y0 ~ Y3` | `4 x 64-bit R/W` | 四通道输出写回地址，绑定至双槽独立页对齐 CMA 输出池 |
+| `0x88 ~ 0xa8` | `N / ROWS / BATCH / ACT / FLAGS` | `5 x 32-bit R/W` | 矩阵维度、批量大小、激活模式以及 `w4_mode/has_bias/out_q8` 位域 |
+| `0xb0 ~ 0xe0` | `BEST_IDX0 ~ BEST_IDX3` | `4 x 32-bit R` | 片上四通道 Argmax 归并结果，跳过词表浮点写回时直接读出 |
+
+#### 4.5.2 软硬件协同运行时与主机接口交互要点
+
+1. 板端 PS 第六版零拷贝运行时：源码位于 [fpga_gemv_driver.hpp](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/src/cpp_engine/fpga_gemv_driver.hpp) 与 [tensor_server.cpp](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/src/cpp_engine/tensor_server.cpp)，向上层提供 24 字节定长第六版二进制张量协议，向下直接读写上表 MMIO 寄存器并管理 100 MB CMA 权重池、Ping-Pong 双槽输出缓存失效、64 位线性顺序回填 `out_q8` 以及 12 条 Cortex-A9 NEONv1 无分支 `rx_fp16` 融合回传。
+2. 主机侧通用算子库 `fpga_torch 0.7.0`：源码位于 [src/fpga_torch](file:///G:/EDA%20exp/exp_final_optimize_workflow/src/fpga_torch/__init__.py)，通过 `offload_module` 透明替换 `FusedFFN` 与 `CompactSubgraph`，所有 CPU 回退权重封装在普通元组内避免 `.cuda()` 拉回显存；同时提供按形状复用临时 CMA 句柄实现 `0 B` 泄漏、断线 `Circuit-Breaker` 熔断回退、`FpgaLinearAutograd` STE 反向传播以及纯主机原语子包 `fpga_torch.pipeline`。
+3. MinerU 三级异构调度器：源码位于 [cpm_pipeline.py](file:///G:/EDA%20exp/exp_final_optimize_workflow/src/mdtrans_pipe/cpm_pipeline.py)，对外暴露统一入口 `run_baseline`、`run_cpm_cpu` 与 `run_cpm_fpga`，通过 `q0 = 2` 与 `q1 = 8` 有界队列、Johnson 流水车间排序及 `1.5 GiB` 文档级显存门控驱动三端协同。
 
 ## 第五章 测试用例、测试目的与实测结果
 
