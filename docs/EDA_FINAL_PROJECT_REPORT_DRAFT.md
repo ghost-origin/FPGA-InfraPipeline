@@ -1,10 +1,16 @@
-# EDA 技术期末大作业报告初稿
+# EDA 技术期末大作业报告
 
 **题目**：基于 PYNQ-Z2 FPGA 与消费级 GPU 异构协同的大模型及 MinerU 流水推理加速系统设计
 
-**平台**：Xilinx Zynq-7020 PYNQ-Z2 开发板、NVIDIA RTX 4060 Laptop 8 GB 显卡、千兆以太网互联
+**实验平台**：Xilinx Zynq-7020 PYNQ-Z2 开发板、NVIDIA RTX 4060 Laptop 8 GB GPU、Intel i9-13980HX CPU、千兆以太网互联
 
-**版本状态**：初稿第一版，完整收录全部 90 页三基线对照及调度优化后 `99.6%` 零气泡流水实测数据
+**文档状态**：完整实证版，收录全量 90 页四文档三基线对照、调度优化后 `99.6%` Zero-Bubble 流水实测、全部 MATLAB 实证图表及 `fpga_torch 0.7.0` 全栈源码剖析
+
+## 核心结论速览
+
+1. **核心实验结果**：在 90 页真实多模态 PDF 全量实测中，单块 PYNQ-Z2 搭载第四版 `Q8_0/W4A8` 硬件核与第六版运行时，配合三级异构 CPM 流水调度，将核心执行耗时从原始串行的 `182.677 s` 压缩至 `160.935 s`，较原始串行提速 `1.135x` 且较纯 CPU 并行提速 `2.108x`，GPU VLM 占空比由 `84.7%` 跃升至 `99.6%` 零气泡满载，峰值 VRAM 从 `8179.6 MB` 压降至 `7601.6 MB` 实降 `578.0 MB`，主机峰值 RAM 降至全场最低 `4497.0 MB`，全部 `212` 个行内公式与 `52` 个行间公式保持 `100%` 零损失。
+2. **关键硬件实证**：PL 第四版四通道流式 GEMV 加速核在 `xc7z020clg400-1` 芯片 `100.000 MHz` 频率下达成 `WNS = +0.435 ns`、`WHS = +0.017 ns` 与 `0 / 146,699` 零违例 Timing Closure；同板 `TinyStories-15M` 解码达 `89.36 tok/s` 较 ARM FP32 提速 `8.26x`，物理读带宽达 DDR3 理论上限的 `89.0%`；`W4A8` 叠加 `B = 4` 权重复用等效 Q8 带宽达 `12.29 GB/s`，紧凑子图 `W4 + out_q8` 硬件直通提速 `1.86x` 且 CMA 减半。
+3. **机制结论与局限边界**：纯 CPU 并行因吞吐不足产生 `121.34 s` 队列反压与 `64.14 s` 尾阻塞导致 `Slack Time = -185.8 s` 彻底失效，实证脱离 FPGA 协处理器无法在 8 GB 显卡上兼顾 VRAM 安全与高并行度；当前单卡仅卸载 `UniMERNet` 末 2 层 `Transformer FFN` 便以板端 `0.980 s` 完成 `1268` 次矩阵算子，全局 `Slack Time` 受限于未卸载层在默认 CUDA 流上的 `141.77 s` 开销而处于 `+18.58 s`，由此定量确立双卡 PYNQ-Z2 卸载全部 8 层 FFN 将正 `Slack Time` 扩至 `+88.3 s` 并释放 `55.1%` GPU 压缩潜力的演进路线。
 
 ## 目录
 
@@ -14,57 +20,57 @@
    2. 2.2 实验原理
 3. 第三章 系统架构与程序框图
    1. 3.1 总体异构协同系统架构框图
-   2. 3.2 PL 第四版双精度硬件数据流框图
-   3. 3.3 MinerU 三级异构并行流水时序框图
+   2. 3.2 PL 第四版 `Q8_0/W4A8` 双模式硬件数据流框图
+   3. 3.3 MinerU 三级异构并行流水时序框图与三基线实测全景
 4. 第四章 源程序与核心模块逻辑解释
    1. 4.1 PL 第四版加速核顶层模块 `q8_gemv_accel`
    2. 4.2 PL 硬件运行状态监测模块 `gemv_activity_led`
    3. 4.3 PS 端零拷贝驱动与第六版张量服务模块
-   4. 4.4 主机侧算子库 `fpga_torch` 与 MinerU 异构流水调度模块
+   4. 4.4 主机侧算子库 `fpga_torch 0.7.0` 与 MinerU 异构流水调度模块
 5. 第五章 测试用例、测试目的与实测结果
    1. 5.1 硬件综合时序与片上资源验证
-   2. 5.2 同板语言模型端到端解码验证
-   3. 5.3 第六版算子库与板端特性专项验证
-   4. 5.4 MinerU 全量 90 页三基线对照与 Slack Time 归因验证
+   2. 5.2 同板语言模型端到端 Decode 验证
+   3. 5.3 `fpga_torch 0.7.0` 算子库与第六版板端特性专项验证
+   4. 5.4 MinerU 全量 90 页三基线对照与 `Slack Time` 压缩潜力分析
 6. 第六章 实验中遇到的问题和解决办法
 
 ## 第一章 实验目的
 
-1. 掌握 Xilinx Zynq-7020 异构片上系统的软硬件协同开发全流程，深入理解处理器端 PS 与可编程逻辑端 PL 之间基于 AXI-Lite 控制总线与四路 64 位高性能 AXI-HP 数据总线的高带宽交互机制。
-2. 针对大语言模型解码与多模态文档解析中普遍存在的访存带宽瓶颈，设计并实现支持对称分组 INT8 与 W4A8 双精度权重复用、片上激活查找表以及流式重定量的专用 FPGA 硬件加速核，并在 100.000 MHz 时钟下达成零时序违例收敛。
-3. 解决消费级 8 GB 显卡在运行 MinerU 多模态文档解析系统时面临的显存逼近红线与跨阶段串行空转难题，构建基于千兆以太网、连续物理内存 CMA 与双槽乒乓缓冲的通用 PyTorch 硬件卸载库 `fpga_torch`。
-4. 基于关键路径法 CPM 设计显卡、主机处理器与 FPGA 三端异构并行流水线，并通过原始串行脚本、纯 CPU 并行流水与 FPGA 并行流水三基线严格对照，实证检验 FPGA 协处理器在端到端提速、显存安全、主机资源卸载与后续 GPU 压缩潜能释放上的核心价值。
-5. 熟悉高层次综合 Vitis HLS、手写 Verilog RTL、Vivado 综合布局布线、嵌入式 ARM NEON 向量化及自动化软硬件回归验证流程，形成工程级可复现的端到端系统作品。
+1. 掌握 Xilinx Zynq-7020 异构 SoC 的软硬件协同开发全流程，深入理解处理系统 PS 与可编程逻辑 PL 之间基于 `AXI-Lite` 控制总线及四路 64 位高性能 `AXI-HP` 数据总线的高带宽交互机制。
+2. 针对大语言模型自回归 Decode 与多模态文档解析中典型的 Memory-Bound 访存带宽瓶颈，设计并实现支持 `Q8_0` 与 `W4A8` 双模式分组量化、片上权重复用、片上 PWL 激活查找表以及流式 `out_q8` 硬件重量化的专用 FPGA 加速核，并在 `100.000 MHz` 主时钟下达成零违例 Timing Closure。
+3. 面向 8 GB 消费级 GPU 运行 MinerU 多模态文档解析时面临的 VRAM 逼近红线与跨阶段串行空转难题，构建基于千兆以太网、连续物理内存 CMA 与 Ping-Pong 双槽乒乓缓冲的通用 PyTorch 硬件卸载算子库 `fpga_torch 0.7.0`。
+4. 基于关键路径法 CPM 构建 GPU、Host CPU 与 PYNQ-Z2 FPGA 三端异构并行流水线，通过原始串行脚本、纯 CPU 并行流水与 FPGA 并行流水三基线严格对照，定量检验 FPGA 协处理器在端到端提速、VRAM 安全余量、主机资源卸载与 `Slack Time` 压缩潜力释放上的工程贡献。
+5. 贯通 Vitis HLS 高层次综合、手写 Verilog RTL、Vivado 综合布局布线、嵌入式 ARM NEON 向量化及自动化软硬件回归验证流程，交付数据可复现、图表全溯源的完整工程系统。
 
 ## 第二章 实验内容和原理
 
 ### 2.1 实验内容
 
-本作品以一块基于 Xilinx `xc7z020clg400-1` 芯片的 PYNQ-Z2 开发板与一台配备 NVIDIA RTX 4060 Laptop 8 GB 显卡及 Intel i9-13980HX 处理器的主机作为异构实验平台，通过千兆以太网互联，自底向上完成五层全栈设计与实机验证：
+本作品以一块基于 Xilinx `xc7z020clg400-1` 芯片的 PYNQ-Z2 开发板与一台配备 NVIDIA RTX 4060 Laptop 8 GB GPU 及 Intel i9-13980HX CPU 的主机作为异构实验平台，通过千兆以太网互联，自底向上完成五层全栈设计与实机验证：
 
-1. 可编程逻辑端 PL 第四版加速核：基于 Vitis HLS 与手写 Verilog RTL 设计四通道 64 位 AXI-HP 权重复用加速核 `q8_gemv_accel` 与板载 LED 实时状态指示模块 `gemv_activity_led`，支持 Q8_0 与 W4A8 双精度权重、最大 4 路批量权重复用、片上偏置叠加、片上 ReLU、GELU 与 SiLU 激活以及流式组 32 Q8_0 输出重定量。
-2. 处理器端 PS 第六版嵌入式运行时：在双核 ARM Cortex-A9 Linux 平台上采用 C++17、ARM NEON 向量指令集与 OpenMP 实现零拷贝 CMA 驱动 `FpgaGemvDriver`、紧凑子图引擎 `CompactGraphEngine` 与持久连接张量服务 `tensor_server`。
-3. 主机侧通用 PyTorch 加速库 `fpga_torch 0.7.0`：封装二进制张量协议、向量化量化打包、无感知模型替换接口 `offload_module`、`FusedFFN` 与 `CompactSubgraph`，支持断线自动熔断回退 CPU FP32 及独立主机流水线子包 `fpga_torch.pipeline`。
-4. 独立语言模型全流程解码验证：在单块 PYNQ-Z2 上部署 `TinyStories-15M` 完整自回归解码与逐层流式预填充解码拆分协同，作为同板纯硬件算力标尺。
-5. MinerU 多模态文档解析三基线异构并行流水系统：在 90 页四篇真实工程与学术 PDF 测试集上构建并实测原始串行、纯主机 CPU 并行与单卡 FPGA 第六版并行三组对照，全面量化端到端速度、显存安全、主机内存负载与非关键路径 `slack time`。
+1. 可编程逻辑端 PL 第四版加速核：基于 Vitis HLS 与手写 Verilog RTL 设计四通道 64 位 `AXI-HP` 权重复用加速核 `q8_gemv_accel` 与板载 LED 实时状态监测模块 `gemv_activity_led`，支持 `Q8_0` 与 `W4A8` 双模式分组量化权重、最大 `B = 4` 批量权重复用、片上 Bias 叠加、片上 ReLU、GELU 与 SiLU 激活以及流式组 32 `out_q8` 硬件重量化。
+2. 处理器端 PS 第六版嵌入式运行时：在双核 ARM Cortex-A9 Linux 平台上采用 C++17、ARM NEON SIMD 向量指令与 OpenMP 实现 Zero-Copy CMA 驱动 `FpgaGemvDriver`、紧凑子图引擎 `CompactGraphEngine` 与持久连接张量服务 `tensor_server`。
+3. 主机侧通用 PyTorch 加速算子库 `fpga_torch 0.7.0`：构建涵盖二进制张量协议、向量化量化打包、无感知模型替换 `offload_module`、`FusedFFN`、`CompactSubgraph`、`FpgaLinearAutograd` 直通估计器 STE 反向传播、Circuit-Breaker 熔断回退 CPU FP32 及独立主机流水原语包 `fpga_torch.pipeline` 的完整软件生态。
+4. 独立语言模型端到端 Decode 验证：在单块 PYNQ-Z2 上部署 `TinyStories-15M` 完整自回归解码与逐层流式 Prefill/Decode 拆分协同，作为同板纯硬件算力标尺。
+5. MinerU 多模态文档解析三基线异构并行流水系统：在 90 页四篇真实工程与学术 PDF 测试集上实测原始串行、纯主机 CPU 并行与单卡 FPGA 第六版并行三组对照，全面量化端到端耗时、VRAM 安全、主机 RAM 负载与非关键路径 `Slack Time`。
 
 ### 2.2 实验原理
 
 #### 2.2.1 MinerU 多模态文档解析系统及其计算瓶颈
 
-MinerU 是一套面向科研文献、工程手册与扫描文档的高精度开源 PDF 转结构化 Markdown 解析引擎。与传统仅抽取文本流的 PDF 工具不同，MinerU 必须同时识别双栏复杂版面、跨页表格、嵌入式插图以及高密度行内与行间 LaTeX 数学公式，其混合解析管线由六个顺序阶段串联构成：
+MinerU 是一套面向科研文献、工程手册与扫描文档的高精度开源 PDF 转结构化 Markdown 解析系统。与仅抽取文本流的传统工具不同，MinerU 必须同时处理双栏版面、跨页表格、嵌入式插图以及高密度行内与行间 LaTeX 数学公式，其混合解析管线由六个顺序阶段构成：
 
-1. 阶段 S0 为文档光栅化渲染：利用 `pypdfium2` 在主机 CPU 上按分块将 PDF 矢量页渲染为高分辨率位图图像。
-2. 阶段 S1 为视觉语言大模型主干推理：在 GPU 上运行基于 TurboMind 引擎的视觉语言大模型 VLM，负责整页语义结构理解、正文抽取与块级区域定位。
-3. 阶段 S2 为版面与阅读顺序细化：运行 `PP-DocLayoutV2` 检测器及其 39 层 Transformer 阅读顺序网络，精确定位行内公式区域并掩蔽图表与行间公式。
-4. 阶段 S3 为数学公式识别 MFR：运行 `UniMERNet-small` 编解码器，其 8 层 Transformer 解码器以自回归方式将公式图像逐词元解码为 LaTeX 源码，该解码器包含 80 个线性投影层与 8 个融合前馈网络 FFN。
-5. 阶段 S4 为文字检测与识别 OCR：运行 PaddleOCR 检测与识别子模型，补全插图题注与扫描文字块。
-6. 阶段 S5 与 S6 为结构合并与排版渲染：将全部识别框回填至统一中间 JSON 并渲染最终 Markdown 文档。
+1. 阶段 S0 为 PDF 光栅化渲染：使用 `pypdfium2` 在 Host CPU 上按分块将矢量 PDF 页面渲染为高分辨率位图。
+2. 阶段 S1 为 VLM 主干推理：在 GPU 上运行基于 TurboMind 引擎的视觉语言大模型，完成整页语义解析、正文抽取与块级定位。
+3. 阶段 S2 为版面与阅读顺序分析：运行 `PP-DocLayoutV2` 检测器及其 39 层 Transformer 阅读顺序网络，定位行内公式区域并生成图表与行间公式掩码。
+4. 阶段 S3 为数学公式识别 MFR：运行 `UniMERNet-small` 编解码器，其 8 层 Transformer Decoder 以自回归方式逐 Token 解码公式图像为 LaTeX 源码，包含 80 个线性投影层与 8 个 `Transformer FFN` 模块。
+5. 阶段 S4 为 OCR 文字检测与识别：运行 PaddleOCR 检测与识别子模型，补全插图题注与扫描文字。
+6. 阶段 S5 与 S6 为结构合并与排版渲染：将全部识别框回填至统一中间 JSON 并输出最终 Markdown 文档。
 
-在 8 GB 消费级显卡上，原始 MinerU 存在显存触顶与串行空转两类结构性瓶颈：
+在 8 GB 消费级 GPU 上，原始 MinerU 暴露出两类结构性瓶颈：
 
-1. 显存容量触顶瓶颈：VLM 权重、KV 缓存与 S2 至 S4 侧车模型全部驻留于 8188 MB 显卡内，90 页实测显存峰值高达 `8179.6 MB` 达到 `99.9%` 红线，在 Windows WDDM 机制下极易触发系统内存换页。
-2. 串行空转与纯 CPU 卸载失效瓶颈：原始脚本按分块顺序等待 S0 与 S2 至 S5，使主力 VLM 占空比仅有 `84.7%`；若不使用 FPGA 而将侧车迁至纯 CPU 并行，虽然可释放显存，但主机处理器吞吐远低于 GPU 出图速率，会迅速顶满队列引发长达百秒级的反压饿死。
+1. VRAM 容量触顶瓶颈：VLM 权重、`KV Cache` 与 S2 至 S4 辅模型全部常驻于 `8188 MB` 显存内，90 页实测峰值 VRAM 达 `8179.6 MB` 占总量 `99.9%`，在 Windows WDDM 机制下极易触发系统内存换页。
+2. 串行空转与纯 CPU 卸载失效瓶颈：原始串行脚本按分块等待 S0 与 S2 至 S5，使主力 VLM 占空比仅有 `84.7%`；若不引入 FPGA 而将辅模型迁至纯 CPU 并行，主机处理器吞吐远低于 GPU 出图速率，队列迅速饱和并引发长达百秒级的 Backpressure 队头阻塞。
 
 #### 2.2.2 对称分组低比特量化原理 Q8_0 与 W4A8
 
@@ -80,43 +86,47 @@ $$y_r = b_r + \sum_{g=0}^{n/32 - 1} \left( s^{(w)}_{r,g} \cdot s^{(x)}_g \right)
 
 #### 2.2.3 Zynq-7020 四通道 AXI-HP 权重复用与片上硬件融合原理
 
-为将 PYNQ-Z2 的片外访存带宽与片上逻辑潜能压榨至极致，本系统在第四版加速核中融合了四项核心微架构原理：
+为将 PYNQ-Z2 的片外访存带宽与片上逻辑资源利用至极限，本系统在第四版加速核中融合了四项核心微架构机制：
 
-1. 四通道并行分条与无气泡四级数据流：将输出行维度 $d$ 均分为 4 个连续条带并绑定至 Zynq-7020 全部 4 个 64 位高性能从接口 `S_AXI_HP0` 至 `S_AXI_HP3`。核内构建跨行 `DATAFLOW` 四级流水，依次完成权重长突发流读取、组内整型点积、定点缩放累加与后处理写回，持续发起 256 拍连续 AXI 突发传输，彻底消除行间重启气泡，实测物理读带宽达到 DDR3 理论上限的 `89.0%`。
-2. 4 路批量片上权重复用：在计算启动前将最多 $B = 4$ 个样本的量化输入 `xq` 与缩放因子 `xs` 一次性预装入片上双口 BRAM。随后每从 DDR3 读取 1 次权重行，片上阵列同时驱动 4 路激活并行乘加，使单次访存产生 4 倍计算吞吐，结合 W4A8 压缩后等效 Q8 复用带宽实测达到 `12.29 GB/s`。
-3. 单周期定点数累加与片上 256 项 PWL 激活查找表：以单周期 `ap_fixed<36, 16>` 定点累加器替代高延迟浮点加法反馈回路，确保内层循环达成严格 `II = 1`；在写回级内置 256 项分段线性查找表直接完成片上偏置叠加、ReLU、GELU 与 SiLU 非线性激活，消除软件后处理开销。
-4. 流式片上 `out_q8` 硬件直通与片上 Argmax：在 FFN 两层连续矩阵乘之间启用 `out_q8` 标志位，由 PL 直接按 32 维分组计算最大绝对值与 Q8_0 量化打包后写入输出缓冲，省去中间层的 FP32 回写与 PS 端 CPU 重定量；在词表投影层启用 `argmax_only` 跳过 128 KB 浮点 logits 写回，由片上直接归并四通道最大索引。
+1. 四通道并行分条与 Zero-Bubble 四级 `DATAFLOW`：将输出行维度 $d$ 均分为 4 条连续条带并绑定至 Zynq-7020 全部 4 个 64 位高性能从接口 `S_AXI_HP0` 至 `S_AXI_HP3`。核内构建跨行四级 `DATAFLOW` 流水，依次完成 256 拍连续 `AXI Burst` 权重流读取、组内整型点积、定点缩放累加与后处理写回，彻底消除行间重启气泡，实测物理读带宽达到 DDR3 理论上限的 `89.0%`。
+2. `B = 4` 批量片上权重复用：计算启动前将最多 4 路样本的量化激活 `xq` 与缩放因子 `xs` 一次性预装入片上双口 BRAM。每从 DDR3 读取 1 次权重行，片上阵列同时驱动 4 路激活并行乘加，使单次访存换取 4 倍算力吞吐；叠加 `W4A8` 压缩后等效 Q8 复用带宽实测达到 `12.29 GB/s`。
+3. 单周期定点数累加与片上 256 项 PWL 查找表激活：以单周期 `ap_fixed<36, 16>` 定点累加器替代高延迟浮点加法反馈回路，确保内层循环达成严格 `II = 1 Pipeline`；写回级内置 256 项分段线性查找表直接完成片上 Bias 叠加与 ReLU、GELU、SiLU 非线性激活，消除软件后处理开销。
+4. 流式片上 `out_q8` 硬件重量化与片上 Argmax：在 FFN 两层连续矩阵乘之间启用 `out_q8` 标志，由 PL 直接按 32 维分组求最大绝对值并打包为 `Q8_0` 写回缓冲，免除中间层 FP32 回写与 PS 端 CPU 软件重量化；在词表投影层启用 `argmax_only` 跳过 128 KB 浮点 logits 写回，在片上归并四通道最大索引。
 
-#### 2.2.4 连续物理内存 CMA 与双槽乒乓零拷贝机制
+#### 2.2.4 连续物理内存 CMA 与 Ping-Pong 双槽零拷贝机制
 
-Zynq-7020 的 PS 与 PL 共享 512 MB 板载 DDR3 物理内存，但 Linux 虚拟地址空间不连续且 ARM Cortex-A9 带有 L1 与 L2 数据缓存。为实现零拷贝高频调用，板端运行时通过 `libxlnk_cma` 预分配四块物理地址连续的 CMA 内存池：
+Zynq-7020 的 PS 与 PL 共享 512 MB 板载 DDR3 物理内存，但 Linux 虚拟地址空间不连续且 ARM Cortex-A9 带有 L1/L2 Data Cache。为支撑 Zero-Copy 高频调用，板端运行时通过 `libxlnk_cma` 预分配四块物理连续 CMA 内存池：
 
-1. 非缓存权重池 `w_pool_` 容量 100 MB 与非缓存偏置池 `bias_pool_` 容量 2 MB：权重与偏置在模型加载期按 4 通道 64 位对齐一次排布写入并执行 `dsb sy` 内存屏障，推理期间全程常驻 DDR3 零拷贝直读。
-2. 双槽非缓存输入池 `x_buf_` 容量 64 KB：划分为槽位 0 与槽位 1 各 32 KB，支持按 64 位严格线性顺序写入以最大化写合并突发。
-3. 双槽独立页对齐缓存输出池 `y_buf_[0]` 与 `y_buf_[1]`：分别独立分配并按 4 KB 页边界对齐，硬件写回完成后对对应槽位精准执行 `cma_invalidate_cache`，确保双槽乒乓重叠上一分块 ARM NEON 解交织与下一分块 PL DMA 计算时缓存严格一致。
+1. 非缓存权重池 `w_pool_` 容量 100 MB 与非缓存偏置池 `bias_pool_` 容量 2 MB：权重与偏置在加载期按 4 通道 64 位对齐一次排布写入并执行 `dsb sy` 内存屏障，推理期间全程常驻 DDR3 直读。
+2. 双槽非缓存输入池 `x_buf_` 容量 64 KB：划分为槽位 0 与槽位 1 各 32 KB，支持按 64 位严格线性顺序写入以触发总线 Write-Combining 写合并突发。
+3. 双槽独立页对齐缓存输出池 `y_buf_[0]` 与 `y_buf_[1]`：独立分配并按 4 KB 页边界对齐，硬件写回完成后对对应槽位精准执行 `cma_invalidate_cache`，确保 Ping-Pong 双槽乒乓重叠上一分块 ARM NEON 解交织与下一分块 PL DMA 计算时缓存严格一致。
 
-#### 2.2.5 千兆以太网二进制张量协议与主机算子库抽象
+#### 2.2.5 千兆以太网第六版张量协议与 `fpga_torch 0.7.0` 通用算子库架构
 
-上位机与 PYNQ-Z2 之间采用基于千兆以太网 TCP 长连接的极简二进制张量协议，关闭 Nagle 算法即开启 `TCP_NODELAY`，并在第六版协议中达成全向后兼容升级：
+为打破传统 FPGA 项目将板卡控制硬编码进单一测试脚本的局限，本系统在主机侧独立构建了面向 PyTorch 生态的通用硬件卸载算子库 `fpga_torch 0.7.0`，自底向上划分为六个高内聚模块：
 
-1. 定长 24 字节请求头 `TensorReqHeader` 包含魔数 `0x46504741`、指令码 `cmd` 及四个 32 位参数，完整支持权重加载 `TCMD_LOAD_WEIGHT`、融合图注册 `TCMD_REGISTER_GRAPH`、持久化图执行 `TCMD_EXEC_REG_GRAPH`、16 维对齐紧凑子图 `TCMD_EXEC_COMPACT_GRAPH` 以及能力探测 `TCMD_QUERY_CAPS`。
-2. 零拷贝与零拆包通信：主机侧在载荷不大于 256 KB 时将请求头与张量数据合并至单一复用缓冲区一次 `sendall`，板端使用 `sendmsg` 合并 16 字节响应头与输出数据一次回传，主机接收侧通过 `recv_into` 直接写入 PyTorch 目标张量底层存储。
-3. 融合 NEON 无分支半精度回传：针对 Zynq-7020 Cortex-A9 缺乏硬件 FP16 指令的特性，板端在解交织写出阶段内联 12 条 NEONv1 无分支整数位运算直接产出 IEEE FP16，在不增加内存二次扫描的前提下将大输出块网络流量减半。
-4. 主机侧透明算子库 `fpga_torch 0.7.0`：通过 `offload_module` 自动扫描任意 PyTorch 网络并将目标 `nn.Linear`、成对 FFN 或残差层归一化块无缝替换为 `FusedFFN` 与 `CompactSubgraph`，超过单卡最优批阈值时自动切换至主机 CPU 回退副本且不在 GPU 滞留任何冗余权重，遇到板卡掉线时一键触发熔断回退 CPU FP32 保障任务零中断。
+1. 协议与设备管理层 `client.py`：导出 `FpgaDevice`、`CapsInfo` 与 `FutureTensor`，管理持久 TCP 连接与 `TCP_NODELAY`，支持能力探测 `TCMD_QUERY_CAPS`、256 KB 以下头体合并单次 `sendall`、基于 `recv_into` 的 Zero-Copy 接收、异步 `FutureTensor` 流水以及按 `pool_epoch` 校验的句柄失效防护。
+2. 向量化量化打包层 `quant.py`：导出 `pack_weight_q8_4ch`、`pack_weight_w4_4ch` 与 `pack_input_q8_batch`，生成 Zynq-7020 四通道 64 位对齐权重与 32 维分组量化输入；`pack_input_q8_view` 复用线程局部 Pinned Memory 缓冲并在当前 CUDA 流记录事件完成非阻塞 D2H 拷贝，零全局同步阻塞。
+3. 持久化硬件算子层 `nn.py`：导出 `FpgaLinear`、`FusedFFN`、`CompactSubgraph`、`FpgaGRU` 与 `FpgaLayerNorm`，与 `torch.nn.Module` 完全同构，内建自适应批大小路由门限 `fpga_max_batch`、跨层 `out_q8` 硬件直通开关以及无子模块注册的纯 CPU 回退副本封装。
+4. 无状态函数与自动求导层 `functional.py` 与 `autograd.py`：导出 `fpga_linear`、`fpga_ffn` 与 `FpgaLinearAutograd`，其中 `functional.py` 维护按形状与精度键索引的临时 CMA 句柄复用池实现 `0 B` 内存泄漏，`FpgaLinearAutograd` 基于直通估计器 STE 在反向传播中保留全精度权重梯度，兼容推理与混合精度微调。
+5. 自动模型改写层 `offload.py`：导出 `offload_module`、`restore_module` 与 `OffloadReport`，自动遍历任意 PyTorch 网络识别目标 `nn.Linear`、成对 `Transformer FFN` 或 `PreLN-FFN` 残差块，按 CMA 预算与精度模式透明替换并支持一键无损还原；关闭 `keep_originals` 时立即释放原 GPU 显存。
+6. 独立主机流水原语子包 `pipeline/` 与 `rl.py`：导出 `Stage1StaticL1Cache`、`ThreadedSlotUpdater`、`FlatRolloutBuffer`、`FrozenAnchorCache` 与 `DoubleBufferedPinnedPrefetcher`，将防跨局碰撞 L1 缓存、四线程并发更新、扁平缓冲区、冻结锚点复用与锁页双缓冲预取彻底解耦为纯主机侧原语，支持脱离板卡独立加速在线推理与强化学习训练。
 
-#### 2.2.6 关键路径法 CPM 异构并行流水与 Slack Time 模型
+在传输与可靠性层面，上位机与板端采用全向后兼容的第六版 24 字节定长请求头 `TensorReqHeader` 与 16 字节响应头。板端在开启 `rx_fp16` 时通过融合 12 条 Cortex-A9 NEONv1 无分支位运算直接将输出转换为 IEEE FP16 并经 `sendmsg` 合并头体回传，避免二次内存扫描并将大输出块网络流量减半。若运行期发生网络中断或协议异常，`FpgaLinear` 与 `FusedFFN` 会立刻触发 Circuit-Breaker 熔断机制，自动切换至驻留于主机 CPU 的 FP32 副本继续执行，且由于回退副本封装在普通元组而非 PyTorch 子模块中，即使上层调用 `.cuda()` 也不会将权重重新拉回显卡，彻底保障 8 GB VRAM 安全与长周期任务零中断。
 
-针对 MinerU 六阶段混合计算图，系统首先通过解耦 S3 公式识别与 S4 文字识别对版面框的虚假数据依赖，将串行执行重构为三级异步生产者消费者流水线：
+#### 2.2.6 关键路径法 CPM 异构并行流水与 `Slack Time` 压缩潜能模型
+
+针对 MinerU 六阶段混合计算图，系统首先解除 S3 数学公式识别与 S4 文字识别对版面框的虚假数据依赖，将串行执行重构为三级异步生产者消费者流水线：
 
 1. 预取级由独立后台线程执行 S0 PDF 光栅化，输出送入有界队列 `q0`。
-2. 主干关键路径级由主线程独占执行 S1 GPU TurboMind VLM，结果送入有界队列 `q1`。
-3. 异构侧车级由后台线程与单卡 PYNQ-Z2 协同完成 S2 版面、S3 融合 FFN 硬件卸载、S4 OCR 以及 S5 与 S6 文档排版，并在多文档调度时采用 Johnson 流水车间排序优先运行侧车重负载文档、末尾安排纯 VLM 扫描文档吸收尾部延迟。
+2. 主干关键路径级由主线程独占执行 S1 GPU TurboMind VLM，结果送入扩容至 8 槽的有界队列 `q1`。
+3. 异构辅模型流水级由后台线程与单卡 PYNQ-Z2 协同完成 S2 版面、S3 `FusedFFN` 硬件卸载、S4 OCR 以及 S5/S6 文档排版，并在多文档调度时采用 Johnson 流水车间排序优先执行辅模型重负载文档、末尾安排纯 VLM 扫描文档吸收尾部延迟。
 
-定义全局非关键路径时间余量即 `Slack Time` 为 VLM 累计耗时与侧车累计耗时之差：
+定义全局非关键路径时间裕量即 `Slack Time` 为关键路径 VLM 耗时与辅模型分支累计耗时之差：
 
 $$\mathrm{Slack\ Time} = T_{\mathrm{VLM}} - \left( T_{\mathrm{S2}} + T_{\mathrm{S3}} + T_{\mathrm{S4}} + T_{\mathrm{S5}} \right)$$
 
-当 $\mathrm{Slack\ Time} > 0$ 且各局部不触发队列反压时，侧车与 FPGA 计算完全被隐藏在 VLM 并发阴影中，整机执行时间收敛至 $T_{\mathrm{VLM}}$；反之若纯 CPU 侧车令 $\mathrm{Slack\ Time} \ll 0$，队列反压将迫使 GPU 长期空转并锁死端到端性能。FPGA 将卸载算子耗时压缩得越短，非关键路径 `Slack Time` 越充裕，未来针对主干 GPU VLM 做量化与合批优化所释放的端到端加速空间就越大。
+当 $\mathrm{Slack\ Time} > 0$ 且各局部不触发队列反压时，辅模型与 FPGA 计算完全隐藏在 VLM 并发阴影中，整机核心执行时间收敛至 $T_{\mathrm{VLM}}$；反之若纯 CPU 辅模型导致 $\mathrm{Slack\ Time} \ll 0$，队头反压会迫使 GPU 长期空转并锁死端到端性能。进一步地，若未来对主干 GPU VLM 施加压缩率 $\alpha$ 的优化，端到端耗时将沿 $T_{\mathrm{exec}}(\alpha) = \max\left(T_{\mathrm{VLM}}(1 - \alpha),\ T_{\mathrm{sidecar}}\right)$ 下降，直至在 $\alpha^* = \mathrm{Slack\ Time} / T_{\mathrm{VLM}}$ 处撞击辅模型底板墙。由此可见，FPGA 卸载越彻底、非关键路径 `Slack Time` 越充裕，未来 GPU 侧优化所释放的端到端压缩潜能就越大。
 
 ## 第三章 系统架构与程序框图
 
@@ -142,7 +152,7 @@ flowchart LR
         PS["PS 双核 ARM Cortex-A9\ntensor_server v6 + 双核 NEON/OpenMP"]
         CMA["512 MB DDR3 连续物理内存池\n100MB 权重 + 2MB 偏置 + 双槽输入输出"]
         AXI["AXI-Lite 控制 0x43C00000\n4 路 64位 AXI-HP0 至 HP3"]
-        PL["PL 第四版脉动加速核 q8_gemv_accel\n100 MHz + Q8/W4A8 + LUT 激活 + out_q8"]
+        PL["PL 第四版四通道流式 GEMV 核 q8_gemv_accel\n100 MHz + Q8/W4A8 + PWL 激活 + out_q8"]
         LED["手写 Verilog 状态指示\ngemv_activity_led LD0 至 LD3"]
         PS <--> CMA
         PS --> AXI
@@ -157,9 +167,9 @@ flowchart LR
 
 图 3-1 总体异构协同系统架构框图
 
-### 3.2 PL 第四版双精度硬件数据流框图
+### 3.2 PL 第四版 `Q8_0/W4A8` 双模式硬件数据流框图
 
-可编程逻辑端 `q8_gemv_accel` 在单核内并行部署 4 条完全对称的处理通道，分别挂接 `S_AXI_HP0` 至 `S_AXI_HP3`。计算开始前由 `load_input_and_bias` 将最多 4 路激活与偏置预加载至片上双口 BRAM，随后 4 通道同步启动零气泡四级 `DATAFLOW` 流水，结构如图 3-2 所示。
+可编程逻辑端 `q8_gemv_accel` 在单核内并行部署 4 条完全对称的处理通道，分别挂接 `S_AXI_HP0` 至 `S_AXI_HP3`。计算开始前由 `load_input_and_bias` 将最多 4 路激活与 Bias 预加载至片上双口 BRAM，随后 4 通道同步启动 Zero-Bubble 四级 `DATAFLOW` 流水，结构如图 3-2 所示。
 
 ```mermaid
 flowchart LR
@@ -172,11 +182,11 @@ flowchart LR
     S4 --> YCH["y0..y3 四路回写 DDR3\n或寄存器输出 best_idx0..3"]
 ```
 
-图 3-2 PL 第四版双精度硬件数据流框图
+图 3-2 PL 第四版 `Q8_0/W4A8` 双模式硬件数据流框图
 
-### 3.3 MinerU 三级异构并行流水时序框图
+### 3.3 MinerU 三级异构并行流水时序框图与三基线实测全景
 
-MinerU 异构并行流水通过有界队列 `q0` 与扩容至 8 的 `q1` 解耦文档渲染、VLM 推理与侧车后处理，结合单卡 PYNQ-Z2 硬件卸载与文档级显存门控实现三端重叠执行，结构如图 3-3 所示。
+MinerU 异构并行流水通过有界队列 `q0` 与扩容至 8 的 `q1` 解耦文档渲染、VLM 推理与辅模型后处理，结合单卡 PYNQ-Z2 硬件卸载与文档级显存门控实现三端重叠执行，拓扑结构如图 3-3 所示。
 
 ```mermaid
 flowchart LR
@@ -184,7 +194,7 @@ flowchart LR
     S0 --> Q0["队列 q0\n容量 2"]
     Q0 --> S1["主线程 S1\nRTX 4060 TurboMind VLM"]
     S1 --> Q1["队列 q1\n容量 8"]
-    Q1 --> SC["后台侧车线程\n安全默认流 + 阈值门控清缓存"]
+    Q1 --> SC["后台辅模型线程\n安全默认流 + 阈值门控清缓存"]
     SC --> S2["S2 版面与阅读顺序\nPP-DocLayoutV2"]
     S2 --> S3["S3 数学公式识别\nUniMERNet 解码器"]
     S3 <--> FPGA["PYNQ-Z2 第六版\nW4A8 FusedFFN 硬件卸载"]
@@ -192,7 +202,13 @@ flowchart LR
     S4 --> S56["S5 与 S6\nJSON 合并与 Markdown 渲染"]
 ```
 
-图 3-3 MinerU 三级异构并行流水时序框图
+图 3-3 MinerU 三级异构并行流水拓扑框图
+
+为直观对比原始串行、纯 CPU 并行与单卡 PYNQ-Z2 零气泡流水在 `RTX 4060 GPU`、`Host CPU` 与 `PYNQ-Z2 FPGA` 三条并行泳道上的真实时间轴映射、VRAM 安全红线与硬件算力演进，系统同步构建了 90 页四文档同轴全景看板如图 3-4 所示。
+
+![图 3-4 MinerU 90 页全量三基线 GPU+CPU+FPGA 三端并行流水全景对比](figures/fig0_cpm_pipeline_dashboard.png)
+
+图 3-4 溯源标注：生成脚本为 [three_baselines_dashboard.html](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/three_baselines_dashboard.html)，数据源自 [bench_three_baselines_all.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_three_baselines_all.json) 与 [bench_b3_fpga_cpm_v6_q8opt.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_b3_fpga_cpm_v6_q8opt.json)。
 
 ## 第四章 源程序与核心模块逻辑解释
 
@@ -235,9 +251,9 @@ extern "C" void q8_gemv_accel(
 
 #### 4.1.2 工作逻辑解释
 
-1. 启动解析阶段：核收到 AXI-Lite 启动信号后解析 `flags` 位域，确定权重格式为 Q8_0 或 W4A8、是否叠加片上偏置及是否开启组 32 流式输出重定量 `out_q8`。
+1. 启动解析阶段：核收到 `AXI-Lite` 启动信号后解析 `flags` 位域，确定权重格式为 `Q8_0` 或 `W4A8`、是否叠加片上 Bias 及是否开启组 32 流式输出重量化 `out_q8`。
 2. 激活预装阶段：`load_input_and_bias` 将最多 4 路激活加载至四份片上双口 BRAM，并对批量维完全分区，保障每拍 4 路并行读取零端口冲突。
-3. 四通道流式并行阶段：`compute_all_channels` 驱动四个对称数据流通道，按 256 拍突发流式读权重并完成 32 路整型点积、`ap_fixed<36, 16>` 单周期累加、偏置及 256 项 PWL LUT 激活，按模式写回 DDR3 或归并输出四路最大索引。
+3. 四通道流式并行阶段：`compute_all_channels` 驱动四个对称 `DATAFLOW` 通道，按 256 拍 `AXI Burst` 流式读权重并完成 32 路整型点积、`ap_fixed<36, 16>` 单周期累加、Bias 叠加及 256 项 PWL LUT 激活，按模式写回 DDR3 或归并输出四路最大索引。
 
 #### 4.1.3 模块接口与参数内容解释
 
@@ -356,110 +372,131 @@ static inline uint16x4_t f32x4_to_f16x4(float32x4_t vf) {
 
 #### 4.3.2 工作逻辑解释
 
-1. 线性 64 位顺序写合并：上一层 PL 输出的 `out_q8` 位于缓存输出槽位，`stage_q8_output_to_x_slot` 按样本行顺序先将相邻两组 32 位缩放因子拼装为 64 位字写入，再顺序拷贝全部整型权重块，消除跨行随机写对非缓存 CMA 总线的带宽损耗。
-2. 融合解交织与无分支半精度写出：当上位机开启 `rx_fp16` 时，`untile_and_postprocess_f16` 在 `vld4q_f32` 解交织后直接于 NEON 寄存器内完成 FP16 转换并写出，避免二次扫描内存，并与下一分块 PL DMA 重叠执行后通过 `sendmsg` 合并头体一次回传。
-3. 流式收包与紧凑子图链式直通：在大批量输入超过 16 KB 时，`StreamTileReceiver` 在另一核心按 4 行分块异步收包并与 PL 计算重叠；`CompactGraphEngine` 自动识别连续线性层并激活 W4A8 与片上 `out_q8` 硬件直通。
+1. 线性 64 位顺序写合并：上一层 PL 输出的 `out_q8` 位于缓存输出槽位，`stage_q8_output_to_x_slot` 按样本行顺序先将相邻两组 32 位缩放因子拼装为 64 位字写入，再顺序拷贝全部整型权重块，充分触发非缓存 CMA 总线的 Write-Combining 写合并突发。
+2. 融合解交织与无分支半精度写出：当上位机开启 `rx_fp16` 时，`untile_and_postprocess_f16` 在 `vld4q_f32` 解交织后直接于 NEON 寄存器内完成 IEEE FP16 转换并写出，消除二次内存扫描，并与下一分块 PL DMA 重叠执行后通过 `sendmsg` 合并头体一次回传。
+3. 流式收包与紧凑子图链式直通：大批量输入超过 16 KB 时，`StreamTileReceiver` 在另一核心按 4 行分块异步收包并与 PL 计算重叠；`CompactGraphEngine` 自动识别连续线性层并激活 `W4A8` 与片上 `out_q8` 硬件重量化链式直通。
 
 #### 4.3.3 第六版协议与指令内容解释
 
-协议定义位于 `pynq/src/cpp_engine/tensor_protocol.hpp`，保持 24 字节定长请求头与 16 字节响应头向后兼容。核心指令涵盖连接探测 `TCMD_PING`、能力查询 `TCMD_QUERY_CAPS`、池重置 `TCMD_RESET_POOL`、双精度权重加载 `TCMD_LOAD_WEIGHT`、持久化图注册与执行 `TCMD_REGISTER_GRAPH` 及 `TCMD_EXEC_REG_GRAPH`，以及紧凑子图执行 `TCMD_EXEC_COMPACT_GRAPH`。
+协议定义位于 `pynq/src/cpp_engine/tensor_protocol.hpp`，保持 24 字节定长请求头与 16 字节响应头向后兼容。核心指令涵盖连接探测 `TCMD_PING`、能力查询 `TCMD_QUERY_CAPS`、池重置 `TCMD_RESET_POOL`、`Q8_0/W4A8` 双模式权重加载 `TCMD_LOAD_WEIGHT`、持久化图注册与执行 `TCMD_REGISTER_GRAPH` 及 `TCMD_EXEC_REG_GRAPH`，以及紧凑子图执行 `TCMD_EXEC_COMPACT_GRAPH`。
 
-### 4.4 主机侧算子库 `fpga_torch` 与 MinerU 异构流水调度模块
+### 4.4 主机侧算子库 `fpga_torch 0.7.0` 与 MinerU 异构流水调度模块
 
-#### 4.4.1 核心卸载与三级流水调度代码
+#### 4.4.1 `fpga_torch` 核心透明卸载、零泄漏复用与流水调度代码
 
-源文件位于 `src/fpga_torch/nn.py`、`src/fpga_torch/offload.py` 与 `src/mdtrans_pipe/cpm_pipeline.py`，异构卸载与三级流水的核心控制逻辑如下：
+源文件位于 `src/fpga_torch/nn.py`、`src/fpga_torch/functional.py`、`src/fpga_torch/offload.py` 与 `src/mdtrans_pipe/cpm_pipeline.py`，核心卸载、无状态句柄复用及三级流水控制逻辑如下：
 
 ```python
-# 透明卸载 UniMERNet 解码器融合前馈层并释放 GPU 权重，回退副本仅驻留 CPU
+# 1. 透明卸载 UniMERNet 解码器融合 FFN，释放原 GPU 权重且回退副本仅驻留 CPU
 dec_rep = offload_module(
     dec_core, fpga_device, min_params=65536, fuse_ffn=True,
     only_fused_ffn=True, max_ffn_blocks=max_ffn_blocks, max_cma_mb=98.0,
     fpga_max_batch=4, precision="w4", fallback_device="cpu", keep_originals=False,
 )
 
-# MinerU CPM 三级并行流水：安全默认流 + 有界队列 q0/q1=8 + 文档级显存门控
+# 2. 函数式接口按 (d_out, d_in, precision) 复用临时 CMA 句柄实现 0 B 泄漏
+handle = device._get_or_alloc_ephemeral_handle(d_out, d_in, precision, packed_w)
+out = device.exec_linear(handle, x_q8_buf, batch_size=B, act_mode=act_mode)
+
+# 3. MinerU CPM 三级并行流水：安全默认流 + 有界队列 q0=2/q1=8 + 文档级显存门控
 q0, q1 = queue.Queue(maxsize=2), queue.Queue(maxsize=8)
 sidecar_stream = None
-# 主线程持续消费 q0 专攻 S1 GPU VLM 并推送至 q1；侧车线程异步执行 S2->S3(FPGA)->S4->S5/S6
+# 主线程持续消费 q0 专攻 S1 GPU VLM；后台辅模型线程异步推进 S2->S3(FPGA)->S4->S5/S6
 ```
 
 #### 4.4.2 工作逻辑解释
 
-1. 零显存滞留透明卸载：`offload_module` 识别目标模块内成对线性层并上传 W4A8 权重至板端 CMA，将模块原地替换为 `FusedFFN`。当 `keep_originals` 为假时立即释放原 GPU 张量，且可选的 CPU 回退副本封装在普通元组中不注册为 PyTorch 子模块，彻底防止调用 `.cuda()` 时误将回退权重重新拉回显存。
-2. 零全局同步与断线熔断保护：量化打包函数 `pack_input_q8_view` 复用线程局部锁页缓冲并在当前流记录事件完成非阻塞拷贝，避免阻断其他 CUDA 流；若执行期捕获网络或协议异常且启用回退，模块一键置位熔断开关并在 CPU FP32 上无缝接管后续计算。
-3. 异构三级流水与显存安全门控：后台线程在安全默认流上异步推进未卸载侧车并在 S3 阶段卸载融合 FFN 至 FPGA；同时将中游队列 `q1` 扩至 8 以消除前重后轻分块反压，取消逐分块全局 `empty_cache` 并改为文档收尾且 PyTorch 保留缓存超过 1.5 GiB 时按需释放。
+1. 零显存滞留透明卸载与自适应路由：`offload_module` 扫描网络并将成对线性层按 `W4A8` 打包注册为板端持久化图，原地替换为 `FusedFFN`；批量不超过 `fpga_max_batch` 时走千兆网口与 PL 硬件，超限时路由至 CPU 回退分支。回退权重封装在普通元组内而不注册为子模块，防止 `.cuda()` 误将权重拉回显存。
+2. 零全局同步打包、临时句柄复用与熔断：`quant.py` 复用线程局部 Pinned Memory 并在当前 CUDA 流记录事件完成非阻塞拷贝；`functional.py` 维护按形状与精度键索引的临时句柄池实现 `0 B` 泄漏；遇断线或协议异常时触发 `Circuit-Breaker` 无缝接管 CPU FP32，并用 `pool_epoch` 防止误用过期句柄。
+3. 通用扩展与异构流水调度：`fpga_torch` 另含 `CompactSubgraph` 16 维对齐硬件链式直通、`FpgaLinearAutograd` STE 反向传播及纯主机子包 `fpga_torch.pipeline 0.7.0`；`cpm_pipeline.py` 将 `q1` 扩至 8 消除反压，并将清缓存改为文档收尾且 PyTorch 保留缓存超过 `1.5 GiB` 时按需触发。
 
 #### 4.4.3 模块接口与内容解释
 
-1. `fpga_torch 0.7.0` 公开核心类包括设备句柄 `FpgaDevice`、能力信息 `CapsInfo`、单层算子 `FpgaLinear`、融合前馈 `FusedFFN`、紧凑子图 `CompactSubgraph`、函数式接口 `functional` 以及主机侧通用流水线子包 `fpga_torch.pipeline`。
-2. `cpm_pipeline.py` 对外暴露统一评测入口 `run_baseline`、`run_cpm_cpu` 与 `run_cpm_fpga`，三者共享相同文档规划、分块切分与 Markdown 渲染模块，仅在执行拓扑与硬件后端上做严格单变量切换。
+1. `fpga_torch 0.7.0` 公开核心类涵盖 `FpgaDevice`、`CapsInfo`、`FutureTensor`、`FpgaLinear`、`FusedFFN`、`CompactSubgraph`、`FpgaGRU`、`FpgaLayerNorm`、`functional`、`FpgaLinearAutograd`、`offload_module`、`restore_module` 及纯主机原语子包 `fpga_torch.pipeline`。
+2. `cpm_pipeline.py` 暴露统一评测入口 `run_baseline`、`run_cpm_cpu` 与 `run_cpm_fpga`，共享一致的文档规划、分块切分与 Markdown 渲染逻辑，仅对执行拓扑与硬件后端做单变量切换。
 
 ## 第五章 测试用例、测试目的与实测结果
 
 ### 5.1 硬件综合时序与片上资源验证
 
-测试目的为验证第四版双精度加速核在 `xc7z020clg400-1` 芯片与 `100.000 MHz` 目标时钟下能否实现全零时序违例收敛，并与早期第一至第三版比特流对比片上资源与功能演进。实测 Vivado 2026.1 布局布线结果如下表所示，全部 146,699 个时序终点零违例，与预期完全一致。
+测试目的为验证第四版 `Q8_0/W4A8` 双模式加速核在 `xc7z020clg400-1` 芯片与 `100.000 MHz` 目标时钟下能否达成全零违例 Timing Closure，并量化第一至第四版比特流的片上资源演进与五轮 HLS 综合收敛轨迹。实测 Vivado 2026.1 布局布线结果如图 5-1 所示，全部 `146,699` 个时序终点零违例。
 
-| 硬件指标项 | v1 比特流 | v2 比特流 | v3 比特流 | v4 比特流 | 芯片上限 | v4 占比 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Slice LUTs | 18,477 | 22,601 | 28,860 | 39,870 | 53,200 | 74.94% |
-| Flip Flops | 22,400 | 24,047 | 31,116 | 46,403 | 106,400 | 43.61% |
-| Register as Latch | 0 | 0 | 0 | 0 | 106,400 | 0.00% |
-| Block RAM Tile | 28 | 28 | 66 | 120 | 140 | 85.71% |
-| DSP48E1 | 68 | 76 | 176 | 212 | 220 | 96.36% |
-| 建立裕量 WNS | +1.216 ns | +0.329 ns | +0.590 ns | +0.435 ns | 不小于 0 | 零违例 |
-| 保持裕量 WHS | +0.017 ns | +0.008 ns | +0.011 ns | +0.017 ns | 不小于 0 | 零违例 |
-| 失败时序端点 | 0 | 0 | 0 | 0 / 146,699 | 0 | 通过 |
+![图 5-1 Zynq-7020 Vivado v1 至 v4 资源演进与五轮 HLS 时序收敛](figures/fig1_vivado_hw_evolution.png)
 
-### 5.2 同板语言模型端到端解码验证
+图 5-1 溯源标注：MATLAB 绘图脚本为 [plot_fig1_hw_evolution.m](file:///G:/EDA%20exp/exp_final_optimize_workflow/scripts/matlab/plot_fig1_hw_evolution.m)，数据源自 [utilization.rpt](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/bitstream/utilization.rpt)、[timing_summary.rpt](file:///G:/EDA%20exp/exp_final_optimize_workflow/pynq/fpga/bitstream/timing_summary.rpt) 与 [FPGA_V4_W4A8_OPTIMIZATION_REPORT.md](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/FPGA_V4_W4A8_OPTIMIZATION_REPORT.md)。
 
-测试目的为在相同 PYNQ-Z2 开发板上运行 `TinyStories-15M` 完整自回归文本生成与预填充解码拆分协同，消除外部设备干扰，纯硬件量化 PL 加速核相对板载双核 ARM Cortex-A9 软件实现的真实提速与带宽利用率。测试结果来自 `docs/FPGA_ARCHITECTURE_NOTE.md` 与 `docs/bench_phase2_fpga_accel.json`，全部生成词元与参考实现严格对齐：
-
-1. 同板端到端 64 词完整解码吞吐：ARM FP32 软件基线为 `10.88 tok/s`，ARM INT8 NEON 向量优化为 `23.25 tok/s`，FPGA 第一版为 `43.75 tok/s`，升级零气泡四级数据流与片上 Argmax 后的 FPGA 第二版达到 `89.36 tok/s`，相较 ARM FP32 提速 `8.26` 倍，相较 ARM INT8 NEON 提速 `3.78` 倍。
-2. 词表头实测物理带宽：32000 维 `wcls` 投影含片上 Argmax 耗时由 `11.87 ms` 压至 `5.23 ms`，物理读带宽达 `1.868 GB/s`，逼近 16 位 525 MHz DDR3 物理上限 `2.10 GB/s` 的 `89.0%`。
-3. 异构拆分协同解码与流式预填充：将词表投影与主干层异构拆分后吞吐达到 `126.44 tok/s`，较板端 ARM NEON 提速 `5.35` 倍且零占显卡；68 词长提示词逐层流式 PD 就绪时延从串行 `76.26 ms` 降至 `45.28 ms`，暴露 KV 气泡缩减 `79.3%`。
-
-### 5.3 第六版算子库与板端特性专项验证
-
-测试目的为验证 `fpga_torch 0.7.0` 与板端 `tensor_server v6` 在批复用带宽、紧凑子图 `W4A8` 加 `out_q8` 硬件链式直通、融合 NEON 半精度回传、零 CMA 泄漏及断线熔断回退上的实机表现。全部单元测试与压测数据来自 `docs/bench_fpga_torch_unit_v4.json`、`docs/bench_v6_features.json` 与离线测试集，各项均一次全绿通过：
-
-| 测试用例 | 实测基线或旧版 | 第六版实机结果 | 精度或泄漏指标 |
-| :--- | :---: | :---: | :---: |
-| `768->3072` Q8_0 批量 `16` | v3 实测 `8.064 ms` | `6.451 ms` 板端，带宽 `6.58 GB/s` | 余弦相似度 `0.999979` |
-| `W4A8 FusedFFN` 批量 `4` | v3 Q8 实测 `8.418 ms` | `1.790 ms` 板端 / `2.873 ms` 墙上 | 等效带宽 `11.86 GB/s`，余弦 `0.995557` |
-| `W4A8 FusedFFN` 批量 `16` | 未支持 | `6.912 ms` 板端，等效 `12.29 GB/s` | 余弦相似度 `0.995448` |
-| 紧凑子图 `PreLN-FFN B=64` | Q8 `16.73 ms` / `0.56 MB` | W4 加 `out_q8` `9.00 ms` / `0.28 MB` | 提速 `1.86x`，CMA 减半，余弦 `0.999842` |
-| 融合 NEON `rx_fp16 B=256` | FP32 墙上 `132.85 ms` | FP16 墙上 `121.08 ms`，提速 `8.9%` | FP32 与 FP16 余弦 `0.999998` |
-| 函数式 `fpga_linear` 50 次循环 | 旧版持续递增泄漏 | 第 1 次与第 50 次均 `0.0352 MB` | 增量严格 `0.000000 MB` |
-| 断线故障注入与离线回退 | 旧版直接抛错中断 | 自动熔断无缝切换至 CPU FP32 | 输出绝对误差 `0.000000` |
-
-### 5.4 MinerU 全量 90 页三基线对照与 Slack Time 归因验证
-
-测试目的为在全部 4 篇工程与学术 PDF 共 90 页、分块大小统一为 12 页的真实工作负载上，以全新独立隔离子进程实测原始串行基线、纯主机 CPU 并行基线、单卡 FPGA 第六版基础并行基线以及完成 `q1=8` 扩容与取消逐块清缓存后的单卡 FPGA 调度优化版，完整验证端到端速度、显存安全、主机内存与公式一致性。数据源自 `docs/bench_three_baselines_all.json` 与 `docs/bench_b3_fpga_cpm_v6_q8opt.json`。
-
-| 评测维度 | 基线一 原始串行 | 基线二 CPU 并行 | 基线三 FPGA v6 基础 | 基线三 FPGA v6 调度优化 | 最优相对串行 / CPU 提升 |
+| 核心硬件收敛指标 | v1 比特流 | v2 比特流 | v3 比特流 | v4 终版比特流 | 芯片上限与占比 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| 总墙上耗时 | `192.828 s` | `349.203 s` | `176.156 s` | `171.211 s` | 省 `21.62 s` / 快 `2.040x` |
-| 核心执行耗时 | `182.677 s` | `339.332 s` | `164.152 s` | `160.935 s` | 快 `1.135x` / 快 `2.108x` |
-| 单页执行均耗 | `2.030 s/页` | `3.770 s/页` | `1.824 s/页` | `1.788 s/页` | 降 `11.9%` / 降 `52.6%` |
+| Slice LUT / Flip-Flop | `18,477 / 22,400` | `22,601 / 24,047` | `28,860 / 31,116` | `39,870 / 46,403` | `74.94% / 43.61%` |
+| BRAM36 / DSP48E1 | `28 / 68` | `28 / 76` | `66 / 176` | `120 / 212` | `85.71% / 96.36%` |
+| 100 MHz WNS / WHS | `+1.216 / +0.017 ns` | `+0.329 / +0.008 ns` | `+0.590 / +0.011 ns` | `+0.435 / +0.017 ns` | `0 / 146,699` 零违例 |
+
+### 5.2 同板语言模型端到端 Decode 验证
+
+测试目的为在相同 PYNQ-Z2 开发板上运行 `TinyStories-15M` 完整自回归解码与逐层流式 Prefill/Decode 拆分协同，消除外部主机干扰，纯硬件量化 PL 加速核相对板载双核 ARM Cortex-A9 的真实提速与 DDR3 带宽利用率如图 5-2 所示，全部生成 Token 与参考实现严格一致。
+
+![图 5-2 PYNQ-Z2 同板 TinyStories-15M 解码吞吐跃迁与物理带宽饱和度](figures/fig2_tinystories_same_board.png)
+
+图 5-2 溯源标注：MATLAB 绘图脚本为 [plot_fig1_hw_evolution.m](file:///G:/EDA%20exp/exp_final_optimize_workflow/scripts/matlab/plot_fig1_hw_evolution.m)，数据源自 [bench_phase2_fpga_accel.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_phase2_fpga_accel.json) 与 [FPGA_ARCHITECTURE_NOTE.md](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/FPGA_ARCHITECTURE_NOTE.md)。
+
+1. 同板端到端 64 Token 解码吞吐：ARM FP32 基线为 `10.88 tok/s`，ARM NEON INT8 为 `23.25 tok/s`，FPGA v1 为 `43.75 tok/s`，升级 Zero-Bubble 四级 `DATAFLOW` 与片上 Argmax 后的 FPGA v2 达到 `89.36 tok/s`，较 ARM FP32 提速 `8.26x`，较 ARM NEON 提速 `3.78x`。
+2. 词表头物理读带宽饱和度：32000 维 `wcls` 投影含片上 Argmax 耗时由 `11.87 ms` 压至 `5.23 ms`，有效读带宽达 `1.868 GB/s`，逼近 16 位 525 MHz DDR3 理论上限 `2.10 GB/s` 的 `89.0%`。
+3. 异构拆分协同与流式 Prefill：词表投影与主干异构拆分吞吐达到 `126.44 tok/s` 较 ARM NEON 快 `5.35x` 且零占显卡；68 Token 提示词逐层流式 PD 就绪时延由 `76.26 ms` 降至 `45.28 ms`，暴露 `KV Cache` 气泡缩减 `79.3%`。
+
+### 5.3 `fpga_torch 0.7.0` 算子库与第六版板端特性专项验证
+
+测试目的为量化验证 `fpga_torch 0.7.0` 与板端 `tensor_server v6` 在批量权重复用、`W4A8` 叠加 `out_q8` 紧凑子图直通、融合 NEON 半精度回传、零 CMA 泄漏及断线 `Circuit-Breaker` 熔断上的实机收益。全部三组核心曲线与实测对照如图 5-3 与下表所示，所有回归单元测试一次全绿通过。
+
+![图 5-3 fpga_torch 0.7.0 批复用带宽扩展、融合 NEON rx_fp16 收益与紧凑子图直通对比](figures/fig3_fpga_torch_operator_scaling.png)
+
+图 5-3 溯源标注：MATLAB 绘图脚本为 [plot_fig2_fpga_torch_ops.m](file:///G:/EDA%20exp/exp_final_optimize_workflow/scripts/matlab/plot_fig2_fpga_torch_ops.m)，数据源自 [bench_fpga_torch_unit_v4.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_fpga_torch_unit_v4.json) 与 [bench_v6_features.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_v6_features.json)。
+
+| 专项验证用例 | 旧版或软件基线 | 第六版实机结果 | 精度或可靠性指标 |
+| :--- | :---: | :---: | :---: |
+| `W4A8 FusedFFN` 批量 `4 / 16` | v3 Q8 `8.418 ms` | `1.790 / 6.912 ms` 板端，等效 `11.86 / 12.29 GB/s` | 余弦相似度 `0.995557 / 0.995448` |
+| 紧凑子图 `PreLN-FFN B=64` | Q8 `16.73 ms` / `0.56 MB` | `W4 + out_q8` `9.00 ms` / `0.28 MB` | 提速 `1.86x`，CMA 减半，余弦 `0.999842` |
+| 融合 NEON `rx_fp16 B=64 / 256` | FP32 `38.13 / 132.85 ms` | FP16 `36.11 / 121.08 ms`，净提速 `+5.3% / +8.9%` | FP32 与 FP16 余弦 `0.999998` |
+| `functional.fpga_linear` 50 次循环 | 旧版持续递增泄漏 | 第 1 次与第 50 次均恒定 `0.0352 MB` | CMA 增长严格 `0.000000 MB` |
+| 断线故障注入与离线回退 | 旧版直接抛错中断 | 触发 `Circuit-Breaker` 自动回退 CPU FP32 | 输出最大绝对误差 `0.000000` |
+
+### 5.4 MinerU 全量 90 页三基线对照与 `Slack Time` 压缩潜力分析
+
+测试目的为在全部 4 篇工程与学术 PDF 共 90 页、分块大小统一为 12 页的真实工作负载上，以全新独立隔离子进程实测原始串行、纯主机 CPU 并行、单卡 FPGA v6 基础并行及零气泡调度优化四组配置，完整检验端到端速度、VRAM 安全、主机内存与 `Slack Time` 压缩潜力。
+
+#### 5.4.1 客观实测结果
+
+三基线全维度指标对比与 `Slack Time` 动态压缩曲线及按步骤分层贡献如图 5-4、图 5-5 与核心对照表所示。
+
+![图 5-4 MinerU 90 页四文档三基线核心耗时、GPU 占空比、显存内存双维安全与 CPU 负载对比](figures/fig4_three_baselines_metrics.png)
+
+图 5-4 溯源标注：MATLAB 绘图脚本为 [plot_fig3_three_baselines.m](file:///G:/EDA%20exp/exp_final_optimize_workflow/scripts/matlab/plot_fig3_three_baselines.m)，数据源自 [bench_three_baselines_all.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_three_baselines_all.json) 与 [bench_b3_fpga_cpm_v6_q8opt.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_b3_fpga_cpm_v6_q8opt.json)。
+
+| 核心评测维度 | 1. 原始串行 | 2. CPU 并行 | 3A. FPGA v6 基础 | 3B. FPGA 零气泡 | 最优较串行 / CPU 提升 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 总墙上 / 核心执行 | `192.8 / 182.7 s` | `349.2 / 339.3 s` | `176.2 / 164.2 s` | `171.2 / 160.9 s` | 快 `1.135x` / 快 `2.108x` |
 | GPU VLM 占空比 | `84.7%` | `45.2%` | `97.6%` | `99.6%` | `+14.9%` / `+54.4%` |
-| GPU 峰值显存 | `8179.6 MB` | `6479.6 MB` | `7683.6 MB` | `7601.6 MB` | 实降 `578.0 MB` 离红线 |
-| 主机峰值 RAM | `5186.6 MB` | `5552.8 MB` | `4474.3 MB` | `4497.0 MB` | 省 `689.6 MB` / 省 `1055.8 MB` |
-| 进程平均 CPU | `136.6%` | `1478.1%` | `162.2%` | `164.2%` | 较 CPU 并行降 `9.0x` |
-| 公式 行内 / 行间 | `212 / 52` | `207 / 51` | `212 / 52` | `212 / 52` | 逐文档 100% 零损失 |
+| GPU 峰值 VRAM / 主机 RAM | `8179.6 / 5186.6 MB` | `6479.6 / 5552.8 MB` | `7683.6 / 4474.3 MB` | `7601.6 / 4497.0 MB` | VRAM 降 `578 MB`，RAM 最低 |
+| 进程平均 CPU 逻辑核 | `1.37 核` | `14.78 核` | `1.62 核` | `1.64 核` | 较 CPU 并行降 `9.0x` |
+| 全局 `Slack Time` / 公式 | 串行无并行 / `212/52` | `-185.8 s` / `207/51` | `+28.9 s` / `212/52` | `+18.6 s` / `212/52` | 零气泡满载且公式 `100%` 对齐 |
 
-实测结果清晰支撑三项核心工程结论：
+![图 5-5 GPU 关键路径压缩潜力折线分析与按步骤分层的 Slack Time 贡献剖析](figures/fig5_slack_potential_and_breakdown.png)
 
-1. 无 FPGA 的纯 CPU 并行流水在工程上不成立：基线二虽把显存降至 `6479.6 MB`，但在时间轴 `94.29 s` 至 `215.63 s` 间产生 `121.34 s` 队列反压饿死与 `64.14 s` 尾阻塞，吃满 `14.8` 核并把主机内存推高至 `5552.8 MB`，执行耗时倒退至串行的 `0.538` 倍。
-2. 单卡 FPGA 第六版加调度优化达成零气泡满载流水：优化后全部 9 个分块从 `0.35 s` 至 `160.70 s` 实现严格零间隙无缝衔接，GPU VLM 占空比攀升至 `99.6%`，执行耗时压至 `160.935 s` 较串行快 `1.135` 倍且较纯 CPU 并行快 `2.108` 倍，同时显存较串行实降 `578.0 MB`，单卡 `pynq1` 以 `5.06 MB` CMA 在板端仅 `0.980 s` 内完成全部 1268 次矩阵算子。
-3. 非关键路径 `Slack Time` 归因与双卡演进动因：在默认 CUDA 流下，当 VLM 达到 `99.6%` 持续满载时，留在 GPU 上的未卸载侧车总耗时仍达 `141.77 s` 使全局 `Slack Time` 为 `+18.58 s`。这定量证明后续接入第二块 PYNQ-Z2 将 UniMERNet 全部 8 个 FFN 进一步剥离出 GPU，将直接释放更多非关键路径余量，为未来压缩 GPU VLM 推理耗时打开更大端到端收益空间。
+图 5-5 溯源标注：MATLAB 绘图脚本为 [plot_fig4_slack_analysis.m](file:///G:/EDA%20exp/exp_final_optimize_workflow/scripts/matlab/plot_fig4_slack_analysis.m)，数据源自 [bench_three_baselines_all.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_three_baselines_all.json) 与 [bench_b3_fpga_cpm_v6_q8opt.json](file:///G:/EDA%20exp/exp_final_optimize_workflow/docs/bench_b3_fpga_cpm_v6_q8opt.json)。
+
+#### 5.4.2 机制归因与客观实验结论
+
+结合图 5-4 与图 5-5 的实测分布，可以得出四项边界清晰的工程结论：
+
+1. **脱离 FPGA 的纯 CPU 并行流水在 8 GB 显卡场景下工程不可行**：基线二虽释放了 `1700 MB` VRAM，但在 `94.29 s` 至 `215.63 s` 间产生 `121.34 s` 队列反压饿死与 `64.14 s` 尾阻塞，吃满 `14.78` 核并将主机 RAM 推高至 `5552.8 MB`，导致全局 `Slack Time = -185.8 s` 陷入永久负裕量。如图 5-5(a) 所示，即便将 GPU VLM 压缩 `60%`，纯 CPU 方案端到端耗时仍被锁死在 `339.3 s` 毫无收益。
+2. **单卡 FPGA v6 与零气泡调度达成满载协同与双维安全**：调度优化后全部 9 个分块从 `0.35 s` 至 `160.70 s` 实现严格零间隙无缝衔接，GPU VLM 占空比推升至 `99.6%`，执行耗时压降至 `160.935 s` 较串行快 `1.135x` 且较纯 CPU 快 `2.108x`，峰值 VRAM 压离红线 `578.0 MB` 且主机 RAM 为全场最低，单卡 `pynq1` 仅耗 `5.06 MB` CMA 便在板端 `0.980 s` 内完成 `1268` 次矩阵算子。
+3. **零气泡版 `Slack Time` 较基础版减少 `10.3 s` 的深层机制归因**：实测数据显示，升级至 `99.6%` 满载后，PYNQ-Z2 FPGA 板端自身耗时始终恒定在 `0.980 s` 未受任何扰动，而残留在 RTX 4060 默认 CUDA 流上的未卸载 `S3` 层与 `S4` 算子因失去原先 `3.45 s` 反压空档与分块清缓存间歇，全程与满载 VLM 迎头争抢 GPU SM 算力，导致 `S3 + S4` 净增 `22.9 s` 仅被 `S2` 省下的 `12.6 s` 部分抵消。这属于以富余非关键路径裕量换取 `3.22 s` 真实端到端加速的良性权衡，同时反向证实了 FPGA 物理独立算力域的抗争抢优势。
+4. **当前局限与双卡 8-FFN 压缩潜力边界**：受限于单卡仅卸载 2 层 `Transformer FFN` 及 Windows WDDM 默认流共享约束，当前单卡拐点位于 GPU VLM 压缩 `11.6%` 处如图 5-5(b) 所示。若接入第二块 PYNQ-Z2 并将 `UniMERNet` 全部 8 层 FFN 乃至阅读顺序层彻底剥离至物理隔离的 FPGA 域，辅模型侧车总耗时有望压低至 `72.0 s` 区间，正 `Slack Time` 将跃升至 `+88.3 s`，为未来 TurboMind VLM 量化与合批优化释放高达 `55.1%` 的端到端压缩潜能。
 
 ## 第六章 实验中遇到的问题和解决办法
 
 ### 6.1 Zynq-7020 组合逻辑 LUT 超限与五轮 HLS 综合收敛
 
-在将第四版双精度 `W4A8` 解包、256 项片上激活查找表以及流式组 32 `out_q8` 重定量链路同步合入单核时，早期综合曾出现 DSP 达 392 个且 Vivado 组合 LUT 达 58,049 个超出芯片上限 53,200 个的严重溢出。经逐级拆解关键路径后采取四项硬件重构措施：将 8 路展开重定量改为单元素流水，以 `ap_fixed<36, 16>` 定点累加器移除浮点扩张逻辑，用 256 项查找表替代双路浮点除法，并将查找表与激活缓冲全部显式绑定至双口 BRAM。经五轮迭代后最终将资源精准压入芯片红线内，达成 `100.000 MHz` 下 `+0.435 ns` 建立裕量与 `0 / 146,699` 零违例收敛。
+在将第四版 `Q8_0/W4A8` 双模式解包、256 项片上 PWL 激活查找表以及流式组 32 `out_q8` 硬件重量化链路同步合入单核时，早期综合曾出现 DSP 达 392 个且 Vivado 组合 LUT 达 58,049 个超出芯片上限 53,200 个的严重溢出。经逐级拆解关键路径后采取四项硬件重构措施：将 8 路展开重量化改为单元素流水，以 `ap_fixed<36, 16>` 定点累加器移除浮点扩张逻辑，用 256 项查找表替代双路浮点除法，并将查找表与激活缓冲全部显式绑定至双口 BRAM。经五轮迭代后最终将资源精准压入芯片红线内，达成 `100.000 MHz` 下 `+0.435 ns` 建立时间裕量 WNS 与 `0 / 146,699` 零违例 Timing Closure。
 
 ### 6.2 双槽 CMA 输出缓冲偏移失效导致的缓存一致性脏读
 
@@ -475,8 +512,8 @@ sidecar_stream = None
 
 ### 6.5 纯 CPU 并行流水队列反压与 8 GB 显卡 WDDM 显存撞顶
 
-在全量 90 页四文档对比测试中发现，原始串行脚本虽无队列阻塞，但全模型挤在 8188 MB 显卡上导致显存峰达 `8179.6 MB` 触发换页；而无 FPGA 的纯 CPU 并行基线虽把显存降至 `6479.6 MB`，却因 CPU 侧车与收尾吞吐过低顶满队列，在时间轴 `94.29 s` 至 `215.63 s` 间造成长达 `121.34 s` 的 GPU 空转与 `64.14 s` 尾阻塞。采用优先加载侧车清理碎片后再按低缓存比加载 TurboMind VLM 的初始化顺序，并结合单卡 PYNQ-Z2 W4A8 硬件卸载与 Johnson 流水车间排序后，既将峰值显存压离红线 `496.0 MB`、主机内存降至全场最低 `4474.3 MB`，又将 GPU VLM 占空比推高至 `97.6%` 以上。
+在全量 90 页四文档对比测试中发现，原始串行脚本虽无队列阻塞，但全模型挤在 `8188 MB` 显卡上导致峰值 VRAM 达 `8179.6 MB` 触发换页；而无 FPGA 的纯 CPU 并行基线虽把 VRAM 降至 `6479.6 MB`，却因 CPU 辅模型分支与文档收尾吞吐过低顶满队列，在时间轴 `94.29 s` 至 `215.63 s` 间造成长达 `121.34 s` 的 GPU 空转与 `64.14 s` 尾阻塞。采用优先加载辅模型、清理碎片后再按低缓存比加载 TurboMind VLM 的初始化顺序，并结合单卡 PYNQ-Z2 `W4A8` 硬件卸载与 Johnson 流水车间排序后，既将峰值 VRAM 压离红线 `578.0 MB`、主机内存降至全场最低 `4497.0 MB`，又将 GPU VLM 占空比推高至 `99.6%`。
 
-### 6.6 侧车跨流兼容性冲突与逐分块全局清缓存阻塞
+### 6.6 辅模型跨流兼容性冲突与逐分块全局清缓存阻塞
 
-通过将并行模式与串行模式的逐阶段耗时对拍发现，在默认配置下每 12 页分块调用一次全局同步的 `torch.cuda.empty_cache()` 且中游队列 `q1` 仅设容量 3，既频繁打断 VLM 推理又在公式密集文档处造成 `3.45 s` 反压气泡。当尝试为侧车开启独立非阻塞 CUDA 流 `torch.cuda.Stream(priority=0)` 时，实机复测暴露出 Windows WDDM 下 PyTorch 独立流与 TurboMind C++ 引擎并发时会在 `UniMERNet` 公式推理首个批次发生跨流阻塞并静默退出。因此最终收敛为稳定方案：在 Windows 平台保留安全默认流，将 `q1` 扩容至 8 以彻底吸收文档波动，移除逐分块全局 `empty_cache` 改为文档收尾 1.5 GiB 阈值门控，并修正主线程 VLM 锁内精确计时。
+通过将并行模式与串行模式的逐阶段耗时对拍发现，在默认配置下每 12 页分块调用一次全局同步的 `torch.cuda.empty_cache()` 且中游队列 `q1` 仅设容量 3，既频繁打断 VLM 推理又在公式密集文档处造成 `3.45 s` 反压气泡。当尝试为辅模型开启独立非阻塞 CUDA 流 `torch.cuda.Stream(priority=0)` 时，实机复测暴露出 Windows WDDM 下 PyTorch 独立流与 TurboMind C++ 引擎并发时会在 `UniMERNet` 公式推理首个批次发生跨流阻塞并静默退出。因此最终收敛为稳定方案：在 Windows 平台保留安全默认流，将 `q1` 扩容至 8 以彻底吸收文档波动，移除逐分块全局 `empty_cache` 改为文档收尾 `1.5 GiB` 阈值门控，并修正主线程 VLM 锁内精确计时。
