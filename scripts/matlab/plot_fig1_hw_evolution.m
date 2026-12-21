@@ -9,13 +9,13 @@ set(0, 'DefaultAxesFontName', 'Microsoft YaHei');
 set(0, 'DefaultTextFontName', 'Microsoft YaHei');
 
 cBlue  = [0.231 0.510 0.965]; % #3B82F6 钴蓝
-cTeal  = [0.176 0.831 0.749]; % #2DD4BF 薄荷青
-cGreen = [0.176 0.831 0.749]; % 统一用薄荷青替代暗绿
+cTeal  = [0.078 0.722 0.651]; % #14B8A6 浅色看板青绿
+cGreen = [0.059 0.463 0.431]; % #0F766E 白底高对比深青字
 cAmber = [0.961 0.722 0.180]; % #F5B82E 琥珀金
-cPurp  = [0.753 0.518 0.988]; % #C084FC 薰衣草紫
+cPurp  = [0.659 0.333 0.969]; % #A855F7 薰衣草紫
 cPink  = [0.957 0.447 0.565]; % #F47290 珊瑚粉
-cRed   = [0.957 0.247 0.369]; % #F43F5E 亮警示红
-cGray  = [0.443 0.443 0.478]; % #71717A 石墨灰
+cRed   = [0.882 0.114 0.282]; % #E11D48 浅色警示红
+cGray  = [0.392 0.455 0.545]; % #64748B 石板灰
 
 %% Figure 1: Vivado v1-v4 Resource Utilization & Timing Closure
 fig1 = figure('Visible', 'off', 'Position', [80 80 1280 540], 'Color', 'w');
@@ -45,19 +45,19 @@ grid on; ax = gca; ax.GridAlpha = 0.25; box off;
 
 nexttile;
 yyaxis left;
-p1 = plot(1:5, [152.80 105.30 99.31 85.64 81.71], '-o', 'Color', cBlue, 'LineWidth', 2.2, 'MarkerFaceColor', cBlue);
+p1 = plot(1:5, [152.80 105.30 99.31 85.64 81.71], '-o', 'Color', cBlue, 'LineWidth', 1.65, 'MarkerFaceColor', cBlue, 'MarkerSize', 5.5);
 hold on;
-yline(53.2, ':', 'Vivado LUT 上限 53.2k', 'Color', cBlue, 'LineWidth', 1.2, 'LabelHorizontalAlignment', 'right', 'FontSize', 8.5);
-plot(5, 39.87, 'p', 'Color', cGreen, 'MarkerFaceColor', cGreen, 'MarkerSize', 11);
+yline(53.2, ':', 'Vivado LUT 上限 53.2k', 'Color', cBlue, 'LineWidth', 1.0, 'LabelHorizontalAlignment', 'right', 'FontSize', 8.4);
+plot(5, 39.87, 'p', 'Color', cTeal, 'MarkerFaceColor', cTeal, 'MarkerSize', 10);
 text(4.85, 29.0, {'Vivado 布线后 39.87k', 'WNS=+0.435ns 零违例'}, 'HorizontalAlignment', 'right', ...
-    'FontSize', 8.8, 'FontWeight', 'bold', 'Color', cGreen);
-ylabel('LUT 估算与布线规模 (k)', 'FontSize', 10.5, 'FontWeight', 'bold'); ylim([0 175]);
+    'FontSize', 8.5, 'FontWeight', 'bold', 'Color', cGreen);
+ylabel('LUT 估算与布线规模 (k)', 'FontSize', 10, 'FontWeight', 'bold'); ylim([0 175]);
 ax = gca; ax.YColor = cBlue;
 
 yyaxis right;
 wnsVer = [1.216 0.329 0.590 0.435];
-p2 = plot(1:4, wnsVer, '-s', 'Color', cAmber, 'LineWidth', 2.0, 'MarkerFaceColor', cAmber);
-yline(0, '--', 'Color', cRed, 'LineWidth', 1.0);
+p2 = plot(1:4, wnsVer, '-s', 'Color', cAmber, 'LineWidth', 1.55, 'MarkerFaceColor', cAmber, 'MarkerSize', 5.5);
+yline(0, '--', 'Color', cRed, 'LineWidth', 0.95);
 wnsDy = [-0.08, -0.11, 0.08, 0.08];
 wnsDx = [-0.06, 0.0, 0.0, 0.0];
 wnsHa = {'right', 'center', 'center', 'center'};

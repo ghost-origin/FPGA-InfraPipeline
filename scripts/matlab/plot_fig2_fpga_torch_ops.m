@@ -8,10 +8,10 @@ v6 = jsondecode(fileread(fullfile(repoRoot, 'docs', 'bench_v6_features.json')));
 
 set(0, 'DefaultAxesFontName', 'Microsoft YaHei');
 set(0, 'DefaultTextFontName', 'Microsoft YaHei');
-cBlue  = [0.231 0.510 0.965]; cTeal  = [0.176 0.831 0.749];
-cAmber = [0.961 0.722 0.180]; cPurp  = [0.753 0.518 0.988];
-cPink  = [0.957 0.447 0.565]; cRed   = [0.957 0.247 0.369];
-cGray  = [0.443 0.443 0.478];
+cBlue  = [0.231 0.510 0.965]; cTeal  = [0.078 0.722 0.651];
+cAmber = [0.961 0.722 0.180]; cPurp  = [0.659 0.333 0.969];
+cPink  = [0.957 0.447 0.565]; cRed   = [0.882 0.114 0.282];
+cGray  = [0.392 0.455 0.545];
 
 fig3 = figure('Visible', 'off', 'Position', [60 60 1420 500], 'Color', 'w');
 tiledlayout(1, 3, 'TileSpacing', 'loose', 'Padding', 'compact');
@@ -26,8 +26,8 @@ xC = reordercats(categorical(bLabels), bLabels);
 bh = bar(xC, bwVals, 0.62, 'FaceColor', 'flat', 'EdgeColor', 'none');
 bh.CData = [cGray; cPurp; cBlue; cBlue; cBlue; cAmber; cTeal];
 hold on;
-l1 = yline(2.10, ':', 'Color', cRed, 'LineWidth', 1.4);
-l2 = yline(7.48, '--', 'Color', cPink, 'LineWidth', 1.3);
+l1 = yline(2.10, ':', 'Color', cRed, 'LineWidth', 1.15);
+l2 = yline(7.48, '--', 'Color', cPink, 'LineWidth', 1.1);
 for i = 1:numel(bwVals)
     text(i, bwVals(i) + 0.45, sprintf('%.2f', bwVals(i)), 'HorizontalAlignment', 'center', ...
         'FontSize', 8.3, 'FontWeight', 'bold');
@@ -77,7 +77,7 @@ ylim([0 22]); ylabel('端到端墙上耗时 (ms)', 'FontSize', 10, 'FontWeight',
 ax = gca; ax.YColor = cBlue;
 
 yyaxis right;
-pCma = plot([1 2], [cw.cma_q8_mb, cw.cma_w4_mb], '-o', 'Color', cAmber, 'LineWidth', 2.2, 'MarkerFaceColor', cAmber, 'MarkerSize', 7.5);
+pCma = plot([1 2], [cw.cma_q8_mb, cw.cma_w4_mb], '-o', 'Color', cAmber, 'LineWidth', 1.65, 'MarkerFaceColor', cAmber, 'MarkerSize', 6.5);
 text(1, cw.cma_q8_mb + 0.055, sprintf('CMA %.2f MB', cw.cma_q8_mb), 'HorizontalAlignment', 'center', 'FontSize', 8.6, 'FontWeight', 'bold', 'Color', [0.72 0.44 0.02], 'BackgroundColor', 'w', 'Margin', 0.4);
 text(2.06, cw.cma_w4_mb + 0.062, sprintf('CMA %.2f MB (-50%%)', cw.cma_w4_mb), 'HorizontalAlignment', 'center', 'FontSize', 8.5, 'FontWeight', 'bold', 'Color', [0.72 0.44 0.02], 'BackgroundColor', 'w', 'Margin', 0.5);
 ylim([0 0.72]); ylabel('板端 CMA 权重占用 (MB)', 'FontSize', 10, 'FontWeight', 'bold');

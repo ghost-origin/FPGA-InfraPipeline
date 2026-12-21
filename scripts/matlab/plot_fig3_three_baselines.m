@@ -13,10 +13,10 @@ b3b = q8;
 
 set(0, 'DefaultAxesFontName', 'Microsoft YaHei');
 set(0, 'DefaultTextFontName', 'Microsoft YaHei');
-cBlue  = [0.231 0.510 0.965]; cTeal  = [0.176 0.831 0.749];
-cAmber = [0.961 0.722 0.180]; cPurp  = [0.753 0.518 0.988];
-cPink  = [0.957 0.447 0.565]; cRed   = [0.957 0.247 0.369];
-cGray  = [0.443 0.443 0.478];
+cBlue  = [0.231 0.510 0.965]; cTeal  = [0.078 0.722 0.651];
+cAmber = [0.961 0.722 0.180]; cPurp  = [0.659 0.333 0.969];
+cPink  = [0.957 0.447 0.565]; cRed   = [0.882 0.114 0.282];
+cGray  = [0.392 0.455 0.545];
 
 names = {'1. 原始串行', '2. CPU并行', '3A. FPGA基础', '3B. FPGA零气泡'};
 xC = reordercats(categorical(names), names);
@@ -67,7 +67,7 @@ bh3 = bar(xC, Y3, 'grouped', 'BarWidth', 0.76);
 bh3(1).FaceColor = cBlue; bh3(1).EdgeColor = 'none';
 bh3(2).FaceColor = cAmber; bh3(2).EdgeColor = 'none';
 hold on;
-yline(8188/1024, '--', 'RTX 4060 显存红线 8.00 GB', 'Color', cRed, 'LineWidth', 1.4, ...
+yline(8188/1024, '--', 'RTX 4060 显存红线 8.00 GB', 'Color', cRed, 'LineWidth', 1.15, ...
     'LabelHorizontalAlignment', 'right', 'FontSize', 8.5);
 for k = 1:2
     for j = 1:4
