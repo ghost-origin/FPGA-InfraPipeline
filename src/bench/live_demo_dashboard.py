@@ -22,9 +22,13 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from live_trace_recorder import RunTraceRecorder  # noqa: E402
+
 HUD_PATH = ROOT / "tmp" / "live_demo_hud.json"
 UI_PATH = pathlib.Path(__file__).with_name("live_demo_ui.html")
 MINERU_PY = pathlib.Path("E:/anaconda/envs/mineru/python.exe")
+TRACE_RECORDER = RunTraceRecorder()
 
 
 class TelemetrySampler:
@@ -119,6 +123,18 @@ class TelemetrySampler:
             with self.lock:
                 self.latest = snap
                 self.history.append(pt)
+            hud_now = read_live_hud()
+            ext_fresh = bool(hud_now.get("active")) and (abs(now - float(hud_now.get("updated_ts", 0) or 0)) < 15.0)
+            if not DEMO_RUNNER.is_running():
+                if ext_fresh and not TRACE_RECORDER.recording:
+                    ext_m = str(hud_now.get("mode", "cli"))
+                    ext_d = "all" if int(hud_now.get("total_pages", 0) or 0) > 50 else "core"
+                    TRACE_RECORDER.start(ext_m, ext_d, external=True)
+                elif TRACE_RECORDER.recording and TRACE_RECORDER.external and not ext_fresh:
+                    TRACE_RECORDER.append(snap, hud_now)
+                    TRACE_RECORDER.finish_and_save(0, hud_now)
+            if TRACE_RECORDER.recording:
+                TRACE_RECORDER.append(snap, hud_now)
             self._stop.wait(0.5)
 
 
@@ -186,6 +202,9 @@ class DemoRunner:
                 cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
             )
+            TRACE_RECORDER.start(mode, docs, external=False)
+            with SAMPLER.lock:
+                TRACE_RECORDER.append(dict(SAMPLER.latest), init_hud)
             threading.Thread(target=self._drain_logs, args=(self.proc, mode, docs), daemon=True).start()
             return True, f"已启动 {mode} ({docs})"
 
@@ -197,10 +216,15 @@ class DemoRunner:
                 with self.lock:
                     self.logs.append(s)
         rc = proc.wait()
+        hud = read_live_hud()
+        with SAMPLER.lock:
+            TRACE_RECORDER.append(dict(SAMPLER.latest), hud)
+        rel_csv, rel_json, cnt = TRACE_RECORDER.finish_and_save(rc, hud)
         with self.lock:
             self.last_exit_code = rc
             self.logs.append(f"[EXIT] {mode} exited with code {rc}")
-        hud = read_live_hud()
+            if rel_csv:
+                self.logs.append(f"[TRACE SAVED] {rel_csv} & {rel_json} ({cnt} 点)")
         if rc == 0 and hud.get("summary"):
             with self.lock:
                 self.saved_results[f"{mode}:{docs}"] = hud["summary"]
@@ -264,7 +288,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "system": sys_snap, "history": hist, "hud": hud, "logs": logs,
                 "running": running, "active_mode": active_mode, "active_docs": active_docs,
-                "saved_results": saved, "ref_baselines": refs,
+                "saved_results": saved, "ref_baselines": refs, "trace": TRACE_RECORDER.status_dict(),
             })
             return
         self.send_error(404)

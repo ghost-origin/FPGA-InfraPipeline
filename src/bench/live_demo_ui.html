@@ -123,6 +123,7 @@
       </h3>
       <svg id="waveSvg" viewBox="0 0 560 190" style="width:100%;height:190px;display:block"></svg>
       <div class="meta" id="timeMeta">已用总时长 -- s · 核心执行 -- s · 速度 -- s/页</div>
+      <div class="meta" id="traceMeta" style="color:var(--teal-tx);font-weight:700">绘图轨迹自动记录：就绪，运行结束自动落盘至 docs/live_traces/</div>
     </div>
   </div>
 
@@ -262,6 +263,14 @@ async function poll() {
     $("btnStop").disabled = !d.running;
     drawWave(d.history || []);
     renderCompare(d.saved_results || {}, d.ref_baselines || {});
+    const tr = d.trace || {};
+    if (tr.recording) {
+      $("traceMeta").style.color = "var(--blue)";
+      $("traceMeta").textContent = `● 正在自动记录 ${tr.run_type} 绘图轨迹 (${tr.live_count} 点)，结束自动落盘`;
+    } else if (tr.last_csv) {
+      $("traceMeta").style.color = "var(--teal-tx)";
+      $("traceMeta").textContent = `已自动保存绘图轨迹: ${tr.last_csv} (${tr.last_count} 点)`;
+    }
   } catch (e) {}
 }
 poll(); setInterval(poll, 500);
