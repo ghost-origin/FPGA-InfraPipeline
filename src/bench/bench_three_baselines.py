@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -46,6 +47,7 @@ def _run_one(
     names = CORE_DOCS if docs_group == "core" else ALL_DOCS
     pdf_paths = [ROOT / "samples" / n for n in names]
     out_root = ROOT / "output" / f"three_baselines_{docs_group}" / mode
+    os.environ.setdefault("MINERU_LIVE_HUD_JSON", str(ROOT / "tmp" / "live_demo_hud.json"))
 
     if mode == "b1_serial":
         rep = run_baseline(pdf_paths, out_root, chunk_size=chunk_size)

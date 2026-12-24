@@ -160,6 +160,137 @@ class VramMonitor:
         return round(self.peak_mb, 1)
 
 
+class _LiveHudEmitter:
+    """Optional atomic JSON progress emitter gated by MINERU_LIVE_HUD_JSON (zero overhead when unset)."""
+
+    def __init__(self, mode: str, chunk_size: int) -> None:
+        raw = os.environ.get("MINERU_LIVE_HUD_JSON", "").strip()
+        self.path = Path(raw) if raw else None
+        self._lock = threading.Lock()
+        self._t0 = time.perf_counter()
+        self._t_exec0: float | None = None
+        self._state: dict = {
+            "active": True, "mode": mode, "phase": "init", "chunk_size": chunk_size,
+            "total_pages": 0, "vlm_done_pages": 0, "done_pages": 0,
+            "current_doc": "", "current_stage": "加载模型与初始化",
+            "docs": [], "chunks": [], "fpga": {"enabled": False},
+            "elapsed_s": 0.0, "exec_s": 0.0, "init_s": 0.0, "updated_ts": time.time(),
+        }
+        self._flush()
+
+    def update(self, **kw) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            now = time.perf_counter()
+            self._state.update(kw)
+            self._state["elapsed_s"] = round(now - self._t0, 2)
+            if self._t_exec0 is not None and "exec_s" not in kw:
+                self._state["exec_s"] = round(now - self._t_exec0, 2)
+            self._state["updated_ts"] = time.time()
+            self._flush_locked()
+
+    def mark_exec_start(self, specs: list[dict], init_s: float, fpga_info: dict) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            self._t_exec0 = time.perf_counter()
+            self._state["phase"] = "running"
+            self._state["init_s"] = round(init_s, 2)
+            self._state["total_pages"] = sum(s["pages"] for s in specs)
+            self._state["docs"] = [
+                {"doc": s["stem"], "pages": s["pages"], "status": "pending",
+                 "inline_formulas": 0, "display_formulas": 0, "md_chars": 0}
+                for s in specs
+            ]
+            self._state["fpga"] = dict(fpga_info)
+            self._state["current_stage"] = "开始转写"
+            self._flush_locked()
+
+    def on_vlm_done(self, doc: str, chunk_idx: int, pages: int, s1_ms: float) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            self._state["vlm_done_pages"] += pages
+            self._state["current_doc"] = doc
+            self._state["current_stage"] = f"S1 GPU VLM 完成 {doc} 分块 {chunk_idx + 1}"
+            for d in self._state["docs"]:
+                if d["doc"] == doc and d["status"] == "pending":
+                    d["status"] = "running"
+            self._flush_locked()
+
+    def on_chunk_done(self, ct: ChunkTiming, fpga_dev=None) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            self._state["done_pages"] += ct.pages
+            self._state["current_doc"] = ct.doc
+            self._state["current_stage"] = f"S5 分块落盘 {ct.doc} 分块 {ct.chunk_idx + 1}"
+            self._state["chunks"].append({
+                "doc": ct.doc, "chunk_idx": ct.chunk_idx, "pages": ct.pages,
+                "s0_s": round(ct.s0_ms / 1000.0, 2), "s1_s": round(ct.s1_vlm_ms / 1000.0, 2),
+                "s2_s": round(ct.s2_layout_ms / 1000.0, 2), "s3_s": round(ct.s3_mfr_ms / 1000.0, 2),
+                "s4_s": round(ct.s4_ocr_ms / 1000.0, 2), "s5_s": round(ct.s5_middle_ms / 1000.0, 2),
+            })
+            if fpga_dev is not None:
+                tel = fpga_dev.telemetry
+                self._state["fpga"].update({
+                    "enabled": True, "hw_version": fpga_dev.hw_version,
+                    "total_ops": tel.total_ops, "total_graph_ops": tel.total_graph_ops,
+                    "total_board_ms": round(tel.total_board_us / 1000.0, 1),
+                    "equiv_q8_bw": round(tel.equiv_q8_reuse_bw_gbps, 2),
+                })
+            self._flush_locked()
+
+    def on_doc_done(self, ds: DocSummary) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            for d in self._state["docs"]:
+                if d["doc"] == ds.doc:
+                    d["status"] = "done"
+                    d["inline_formulas"] = ds.inline_formulas
+                    d["display_formulas"] = ds.display_formulas
+                    d["md_chars"] = ds.md_chars
+            self._state["current_stage"] = f"S6 Markdown 完成 {ds.doc}"
+            self._flush_locked()
+
+    def finish(self, report: PipelineRunReport) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            self._state.update({
+                "active": False, "phase": "done", "current_stage": "全部文档转写完成",
+                "elapsed_s": report.total_wall_s, "exec_s": report.exec_s,
+                "init_s": report.init_s, "vlm_duty_pct": report.vlm_duty_pct,
+                "peak_vram_mb": report.peak_vram_mb, "peak_host_ram_mb": report.peak_host_ram_mb,
+                "avg_cpu_pct": report.avg_cpu_pct, "fpga": report.fpga_stats,
+                "summary": {
+                    "mode": report.mode, "total_pages": report.total_pages,
+                    "total_wall_s": report.total_wall_s, "exec_s": report.exec_s,
+                    "vlm_duty_pct": report.vlm_duty_pct, "peak_vram_mb": report.peak_vram_mb,
+                    "peak_host_ram_mb": report.peak_host_ram_mb, "avg_cpu_pct": report.avg_cpu_pct,
+                    "fpga_stats": report.fpga_stats,
+                },
+            })
+            self._flush_locked()
+
+    def _flush(self) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._state, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+
 @dataclass
 class ChunkTiming:
     doc: str
@@ -564,6 +695,8 @@ def run_baseline(pdf_paths: list[Path], out_root: Path, chunk_size: int = 12) ->
 
     specs = _plan_doc_specs(pdf_paths, out_root, chunk_size)
     total_pages = sum(s["pages"] for s in specs)
+    hud = _LiveHudEmitter("b1_serial", chunk_size)
+    hud.mark_exec_start(specs, init_s, {"enabled": False})
     chunk_timings: list[ChunkTiming] = []
     doc_summaries: list[DocSummary] = []
     t_exec0 = time.perf_counter()
@@ -589,6 +722,7 @@ def run_baseline(pdf_paths: list[Path], out_root: Path, chunk_size: int = 12) ->
                             vlm_out = predictor.batch_two_step_extract(images=pils, not_extract_list=not_extract_list)
                     ct.t_s1_end = time.perf_counter() - t_exec0
                     ct.s1_vlm_ms = (ct.t_s1_end - ct.t_s1_start) * 1000.0
+                    hud.on_vlm_done(spec["stem"], ci, ct.pages, ct.s1_vlm_ms)
 
                     if not spec["vlm_ocr_enable"]:
                         merged = _run_sidecars_split(
@@ -606,13 +740,16 @@ def run_baseline(pdf_paths: list[Path], out_root: Path, chunk_size: int = 12) ->
                     )
                     ct.s5_middle_ms = (time.perf_counter() - ts5) * 1000.0
                     chunk_timings.append(ct)
+                    hud.on_chunk_done(ct, None)
                 finally:
                     _close_images(images_list)
 
             finalize_middle_json(
                 spec["middle_json"]["pdf_info"], hybrid_model, spec["ocr_enable"], spec["vlm_ocr_enable"]
             )
-            doc_summaries.append(_render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"]))
+            ds = _render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"])
+            doc_summaries.append(ds)
+            hud.on_doc_done(ds)
         finally:
             close_pdfium_document(pdf_doc)
 
@@ -623,7 +760,7 @@ def run_baseline(pdf_paths: list[Path], out_root: Path, chunk_size: int = 12) ->
 
     vlm_busy_s = sum(c.s1_vlm_ms for c in chunk_timings) / 1000.0
     duty_pct = (vlm_busy_s / exec_s * 100.0) if exec_s > 0 else 0.0
-    return PipelineRunReport(
+    rep = PipelineRunReport(
         mode="baseline_serial_gpu",
         chunk_size=chunk_size,
         total_pages=total_pages,
@@ -643,6 +780,8 @@ def run_baseline(pdf_paths: list[Path], out_root: Path, chunk_size: int = 12) ->
         peak_host_ram_mb=vram_mon.peak_host_ram_mb,
         avg_cpu_pct=vram_mon.avg_cpu_pct,
     )
+    hud.finish(rep)
+    return rep
 
 
 def run_cpm_fpga(
@@ -717,6 +856,9 @@ def run_cpm_fpga(
         # Johnson two-machine flow-shop + LPT: run sidecar-heavy jobs first, VLM-only drain jobs last.
         specs.sort(key=lambda s: (1 if s["vlm_ocr_enable"] else 0, -s["pages"]))
     total_pages = sum(s["pages"] for s in specs)
+    hud_mode = "b2_cpu_cpm" if is_cpu_only else "b3_fpga_cpm"
+    hud = _LiveHudEmitter(hud_mode, chunk_size)
+    hud.mark_exec_start(specs, init_s, fpga_offload_rep)
     q0: queue.Queue = queue.Queue(maxsize=2)
     q1: queue.Queue = queue.Queue(maxsize=8)
     worker_errors: list[BaseException] = []
@@ -784,6 +926,7 @@ def run_cpm_fpga(
                             _vlm_ocr_enable=spec["vlm_ocr_enable"], progress_bar=None,
                         )
                         ct.s5_middle_ms = (time.perf_counter() - ts5) * 1000.0
+                        hud.on_chunk_done(ct, fpga_dev)
                     finally:
                         _close_images(imgs)
 
@@ -799,9 +942,9 @@ def run_cpm_fpga(
                             )
                             if sidecar_stream is not None:
                                 sidecar_stream.synchronize()
-                        doc_summaries.append(
-                            _render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"])
-                        )
+                        ds = _render_pure_markdown(spec["middle_json"], spec["doc_dir"], spec["stem"])
+                        doc_summaries.append(ds)
+                        hud.on_doc_done(ds)
                         if (
                             is_cuda_sidecar
                             and torch.cuda.is_available()
@@ -841,6 +984,7 @@ def run_cpm_fpga(
                 vlm_out = predictor.batch_two_step_extract(images=pils, not_extract_list=not_extract_list)
             ct.t_s1_end = time.perf_counter() - t_exec0
         ct.s1_vlm_ms = (ct.t_s1_end - ct.t_s1_start) * 1000.0
+        hud.on_vlm_done(spec["stem"], ci, ct.pages, ct.s1_vlm_ms)
         q1.put((di, ci, ws, we, imgs, vlm_out))
 
     q1.put(None)
@@ -904,7 +1048,7 @@ def run_cpm_fpga(
         else ("gpulock_cuda+pynq1_v6" if is_gpulock
               else ("cuda_stream+pynq1_v6" if is_cuda_sidecar else "cpu+pynq1_v6"))
     )
-    return PipelineRunReport(
+    rep = PipelineRunReport(
         mode=mode_name,
         chunk_size=chunk_size,
         total_pages=total_pages,
@@ -924,6 +1068,8 @@ def run_cpm_fpga(
         peak_host_ram_mb=vram_mon.peak_host_ram_mb,
         avg_cpu_pct=vram_mon.avg_cpu_pct,
     )
+    hud.finish(rep)
+    return rep
 
 
 def run_cpm_cpu(

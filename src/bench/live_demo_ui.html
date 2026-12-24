@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PYNQ-Z2 FPGA + GPU 异构流水实时验收监控看板</title>
+<style>
+  :root {
+    --bg:#F8FAFC; --card:#FFFFFF; --bd:#E2E8F0; --ink:#0F172A; --sub:#475569; --muted:#64748B;
+    --blue:#3B82F6; --teal:#14B8A6; --teal-tx:#0F766E; --amber:#F5B82E; --purp:#A855F7;
+    --pink:#F47290; --red:#E11D48; --rose:#FB7185;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 20px;background:var(--bg);color:var(--ink);font-family:"Microsoft YaHei",system-ui,sans-serif;font-size:13px}
+  .wrap{max-width:1360px;margin:0 auto}
+  .topbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+  .title h1{margin:0;font-size:18px;font-weight:800}
+  .title .sub{font-size:12px;color:var(--sub);margin-top:2px}
+  .ctrl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  select,button{font-family:inherit;font-size:12.5px;border-radius:8px;padding:7px 12px;border:1px solid var(--bd);background:#fff;color:var(--ink);cursor:pointer;font-weight:600}
+  button.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+  button.fpga{background:var(--teal);border-color:var(--teal);color:#fff}
+  button.amber{background:#FFFBEB;border-color:#FCD34D;color:#92400E}
+  button.stop{background:#FFF1F2;border-color:#FECDD3;color:var(--red)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .grid4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:12px}
+  .grid2{display:grid;grid-template-columns:1.25fr 1fr;gap:12px;margin-bottom:12px}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:11px;padding:13px 15px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+  .card h3{margin:0 0 8px 0;font-size:13.5px;display:flex;justify-content:space-between;align-items:center}
+  .metric{font-size:22px;font-weight:800;font-family:Consolas,monospace;line-height:1.15}
+  .meta{font-size:11.5px;color:var(--sub);margin-top:4px;font-family:Consolas,monospace}
+  .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+  .pill.ok{background:#CCFBF1;color:var(--teal-tx)} .pill.warn{background:#FEF3C7;color:#92400E}
+  .pill.bad{background:#FFE4E6;color:var(--red)} .pill.idle{background:#F1F5F9;color:var(--sub)}
+  .bar-bg{position:relative;height:12px;border-radius:6px;background:#F1F5F9;border:1px solid var(--bd);margin-top:8px;overflow:visible}
+  .bar-fill{height:100%;border-radius:5px;transition:width .35s ease}
+  .redline{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--red);left:97.7%}
+  .pbar{height:20px;border-radius:7px;background:#F1F5F9;border:1px solid var(--bd);overflow:hidden;position:relative;margin-top:4px}
+  .pbar-in{height:100%;transition:width .35s ease;display:flex;align-items:center;justify-content:center;color:#fff;font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden}
+  .doc-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+  .doc-item{border:1px solid var(--bd);border-radius:8px;padding:7px 10px;background:#F8FAFC}
+  .doc-item.running{border-color:var(--blue);background:#EFF6FF} .doc-item.done{border-color:#99F6E4;background:#F0FDFA}
+  .cmp-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .cmp-box{border:1px solid var(--bd);border-radius:9px;padding:10px 12px;background:#F8FAFC}
+  .cmp-box.best{border-color:#5EEAD4;background:#F0FDFA}
+  .kv{display:flex;justify-content:space-between;font-size:12px;margin:4px 0}
+  .kv b{font-family:Consolas,monospace}
+  .logbox{background:#0F172A;color:#E2E8F0;font-family:Consolas,monospace;font-size:11.3px;border-radius:8px;padding:9px 11px;height:176px;overflow-y:auto;line-height:1.45;white-space:pre-wrap}
+  table{width:100%;border-collapse:collapse;font-size:11.6px;margin-top:6px}
+  th,td{padding:5px 6px;border-bottom:1px solid var(--bd);text-align:right;font-family:Consolas,monospace}
+  th:first-child,td:first-child{text-align:left;font-family:"Microsoft YaHei",sans-serif}
+  @media(max-width:980px){.grid4,.grid2,.cmp-grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="title">
+      <h1>PYNQ-Z2 FPGA + RTX 4060 异构流水实时验收看板</h1>
+      <div class="sub">支持一键触发或自动捕获 PowerShell 命令行运行进度 · 500 ms 实时硬件遥测</div>
+    </div>
+    <div class="ctrl">
+      <select id="docsSel">
+        <option value="core">快速演示：core 39 页 (约 1 分钟)</option>
+        <option value="all" selected>完整演示：all 90 页 (约 2.8 分钟)</option>
+      </select>
+      <button id="btnB1" class="primary" onclick="startRun('b1_serial')">1. 运行原始串行版</button>
+      <button id="btnB3" class="fpga" onclick="startRun('b3_fpga_cpm')">2. 运行 FPGA 并行优化版</button>
+      <button id="btnV6" class="amber" onclick="startRun('bench_v6')">3. 5秒硬件算子压测</button>
+      <button id="btnStop" class="stop" onclick="stopRun()" disabled>停止</button>
+    </div>
+  </div>
+
+  <div class="grid4">
+    <div class="card">
+      <h3><span>RTX 4060 GPU 显存</span><span id="vramTag" class="pill ok">安全</span></h3>
+      <div class="metric" id="vramVal">-- / 8188 MB</div>
+      <div class="bar-bg"><div id="vramBar" class="bar-fill" style="width:0%;background:var(--blue)"></div><div class="redline" title="8.00 GB WDDM 红线"></div></div>
+      <div class="meta" id="gpuMeta">利用率 --% · 温度 --°C · 功耗 -- W</div>
+    </div>
+    <div class="card">
+      <h3><span>Host CPU 处理器</span><span id="cpuTag" class="pill idle">空闲</span></h3>
+      <div class="metric" id="cpuVal">--%</div>
+      <div class="bar-bg"><div id="cpuBar" class="bar-fill" style="width:0%;background:var(--purp)"></div></div>
+      <div class="meta" id="cpuMeta">等效 -- 核 / -- 逻辑线程</div>
+    </div>
+    <div class="card">
+      <h3><span>主机物理内存 RAM</span><span id="ramTag" class="pill idle">--%</span></h3>
+      <div class="metric" id="ramVal">-- / -- GB</div>
+      <div class="bar-bg"><div id="ramBar" class="bar-fill" style="width:0%;background:var(--amber)"></div></div>
+      <div class="meta">并行模式目标压低内存峰值至 4.4 GB</div>
+    </div>
+    <div class="card">
+      <h3><span>PYNQ-Z2 FPGA v6</span><span id="fpgaTag" class="pill idle">探测中</span></h3>
+      <div class="metric" id="fpgaVal">0 ops</div>
+      <div class="bar-bg"><div id="fpgaBar" class="bar-fill" style="width:0%;background:var(--teal)"></div></div>
+      <div class="meta" id="fpgaMeta">192.168.2.99:5001 · 板端 -- ms</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h3><span>实时转写流水进度</span><span id="runBadge" class="pill idle">就绪</span></h3>
+      <div class="meta" id="stageTxt" style="margin-bottom:8px;color:var(--ink);font-weight:700">等待启动任务...</div>
+      <div style="font-size:11.5px;color:var(--sub);display:flex;justify-content:space-between">
+        <span>阶段 S1 GPU TurboMind VLM 进度</span><b id="vlmProgTxt">0 / 0 页</b>
+      </div>
+      <div class="pbar"><div id="vlmProgBar" class="pbar-in" style="width:0%;background:var(--blue)"></div></div>
+      <div style="font-size:11.5px;color:var(--sub);display:flex;justify-content:space-between;margin-top:8px">
+        <span>阶段 S2 至 S6 辅模型 + FPGA 完整转写落盘</span><b id="doneProgTxt">0 / 0 页</b>
+      </div>
+      <div class="pbar"><div id="doneProgBar" class="pbar-in" style="width:0%;background:var(--teal)"></div></div>
+      <div class="doc-grid" id="docGrid"></div>
+    </div>
+
+    <div class="card">
+      <h3><span>近 90 秒硬件资源实时波形</span>
+        <span style="font-size:11px;font-weight:600;color:var(--sub)">
+          <span style="color:var(--blue)">■ VRAM%</span> &nbsp;
+          <span style="color:var(--teal)">■ GPU%</span> &nbsp;
+          <span style="color:var(--amber)">■ CPU%</span>
+        </span>
+      </h3>
+      <svg id="waveSvg" viewBox="0 0 560 190" style="width:100%;height:190px;display:block"></svg>
+      <div class="meta" id="timeMeta">已用总时长 -- s · 核心执行 -- s · 速度 -- s/页</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <h3><span>同屏加速对比：原始串行 vs 单卡 PYNQ-Z2 FPGA 零气泡并行</span><span class="meta" id="cmpSource">默认展示 90 页锁版参考，本轮实跑完毕后自动覆盖为现场实测</span></h3>
+    <div class="cmp-grid" id="cmpGrid"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h3><span>实时分块阶段耗时 (秒)</span><span class="meta" id="chunkCnt">0 分块</span></h3>
+      <div style="max-height:178px;overflow-y:auto">
+        <table>
+          <thead><tr><th>文档 / 分块</th><th>页数</th><th>S0</th><th>S1 VLM</th><th>S2</th><th>S3/FPGA</th><th>S4</th><th>S5</th></tr></thead>
+          <tbody id="chunkBody"><tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h3><span>实时运行控制台输出</span><span class="meta" id="logCnt">0 行</span></h3>
+      <div class="logbox" id="logBox">等待启动验收对比任务...</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+async function startRun(mode) {
+  const docs = $("docsSel").value;
+  const r = await fetch("/api/run", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode, docs})});
+  const d = await r.json();
+  if (!d.ok) alert(d.message);
+}
+async function stopRun() {
+  await fetch("/api/stop", {method:"POST"});
+}
+function drawWave(hist) {
+  const svg = $("waveSvg"), W = 560, H = 175, P = 28;
+  let s = "";
+  for (let p of [0, 25, 50, 75, 100]) {
+    const y = H - (p / 100) * (H - 16) - 8;
+    s += `<line x1="${P}" y1="${y}" x2="${W-6}" y2="${y}" stroke="#E2E8F0" stroke-width="1"/>`;
+    s += `<text x="2" y="${y+3}" font-size="9.5" fill="#64748B" font-family="Consolas">${p}%</text>`;
+  }
+  const y98 = H - 0.977 * (H - 16) - 8;
+  s += `<line x1="${P}" y1="${y98}" x2="${W-6}" y2="${y98}" stroke="#E11D48" stroke-dasharray="4,3" stroke-width="1.1"/>`;
+  const mkPath = (key, col) => {
+    if (!hist.length) return "";
+    const pts = hist.map((pt, i) => {
+      const x = P + (i / Math.max(hist.length - 1, 1)) * (W - P - 8);
+      const y = H - (Math.min(100, Math.max(0, pt[key] || 0)) / 100) * (H - 16) - 8;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    return `<polyline fill="none" stroke="${col}" stroke-width="1.8" points="${pts}"/>`;
+  };
+  s += mkPath("cpu_pct", "#F5B82E") + mkPath("gpu_util", "#14B8A6") + mkPath("vram_pct", "#3B82F6");
+  svg.innerHTML = s;
+}
+
+function renderCompare(saved, refs) {
+  const b1 = saved.b1_serial || refs.b1_serial;
+  const b3 = saved.b3_fpga_cpm || refs.b3_fpga_cpm;
+  const liveTag = (k) => saved[k] ? '<span class="pill ok">现场实测</span>' : '<span class="pill idle">90页参考</span>';
+  if (!b1 || !b3) return;
+  const sp = (b1.exec_s / Math.max(b3.exec_s, 0.01)).toFixed(3);
+  const dt = (b1.exec_s - b3.exec_s).toFixed(1);
+  const dv = (b1.peak_vram_mb - b3.peak_vram_mb).toFixed(0);
+  const dd = (b3.vlm_duty_pct - b1.vlm_duty_pct).toFixed(1);
+  const fs = b3.fpga_stats || {};
+  $("cmpSource").textContent = (saved.b1_serial || saved.b3_fpga_cpm) ? "已融合本场现场实测结果" : "当前展示 90 页锁版参考，点击上方按钮或终端实跑后自动更新";
+  $("cmpGrid").innerHTML = `
+    <div class="cmp-box"><div class="kv"><b>基线一：原始 MinerU 串行</b>${liveTag("b1_serial")}</div>
+      <div class="kv"><span>核心执行 / 总耗时</span><b>${b1.exec_s} s / ${b1.total_wall_s} s</b></div>
+      <div class="kv"><span>GPU VLM 占空比</span><b>${b1.vlm_duty_pct}%</b></div>
+      <div class="kv"><span>峰值 VRAM / 主机 RAM</span><b style="color:var(--red)">${b1.peak_vram_mb} MB / ${b1.peak_host_ram_mb} MB</b></div></div>
+    <div class="cmp-box best"><div class="kv"><b>基线三：单卡 PYNQ-Z2 FPGA 零气泡</b>${liveTag("b3_fpga_cpm")}</div>
+      <div class="kv"><span>核心执行 / 总耗时</span><b style="color:var(--teal-tx)">${b3.exec_s} s / ${b3.total_wall_s} s</b></div>
+      <div class="kv"><span>GPU VLM 占空比</span><b style="color:var(--teal-tx)">${b3.vlm_duty_pct}%</b></div>
+      <div class="kv"><span>峰值 VRAM / 主机 RAM</span><b style="color:var(--teal-tx)">${b3.peak_vram_mb} MB / ${b3.peak_host_ram_mb} MB</b></div></div>
+    <div class="cmp-box"><div class="kv"><b>FPGA 异构并行净收益</b><span class="pill ok">${sp}x 提速</span></div>
+      <div class="kv"><span>核心执行净省时间</span><b style="color:var(--teal-tx)">-${dt} s</b></div>
+      <div class="kv"><span>GPU 占空比提升</span><b style="color:var(--blue)">+${dd}%</b></div>
+      <div class="kv"><span>显存压降 / 板端耗时</span><b style="color:var(--teal-tx)">-${dv} MB / ${fs.total_board_ms || 980} ms</b></div></div>`;
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/status");
+    const d = await r.json();
+    const s = d.system, h = d.hud || {};
+    const vpct = Math.min(100, s.vram_used_mb / Math.max(s.vram_total_mb, 1) * 100);
+    $("vramVal").textContent = `${s.vram_used_mb.toFixed(0)} / ${s.vram_total_mb.toFixed(0)} MB`;
+    $("vramBar").style.width = vpct.toFixed(1) + "%";
+    $("vramBar").style.background = vpct > 96 ? "var(--red)" : (vpct > 88 ? "var(--amber)" : "var(--blue)");
+    $("vramTag").className = "pill " + (vpct > 96 ? "bad" : (vpct > 88 ? "warn" : "ok"));
+    $("vramTag").textContent = vpct > 96 ? "逼近红线" : (vpct > 88 ? "安全余量" : "充裕");
+    $("gpuMeta").textContent = `利用率 ${s.gpu_util.toFixed(0)}% · 温度 ${s.gpu_temp_c}°C · 功耗 ${s.gpu_power_w} W`;
+    $("cpuVal").textContent = `${s.cpu_pct.toFixed(1)}%`;
+    $("cpuBar").style.width = Math.min(100, s.cpu_pct) + "%";
+    $("cpuTag").textContent = s.cpu_pct > 70 ? "重载" : "轻载";
+    $("cpuTag").className = "pill " + (s.cpu_pct > 70 ? "bad" : "ok");
+    $("cpuMeta").textContent = `等效 ${s.cpu_cores_eq} 核 / ${s.cpu_count} 逻辑线程`;
+    $("ramVal").textContent = `${s.ram_used_gb.toFixed(2)} / ${s.ram_total_gb.toFixed(1)} GB`;
+    $("ramBar").style.width = Math.min(100, s.ram_pct) + "%";
+    $("ramTag").textContent = `${s.ram_pct.toFixed(0)}%`;
+    const fp = h.fpga || {}, ops = fp.total_ops || 0;
+    $("fpgaVal").textContent = `${ops} ops`;
+    $("fpgaBar").style.width = Math.min(100, (ops / 1268) * 100).toFixed(1) + "%";
+    $("fpgaTag").className = "pill " + (s.fpga_online ? "ok" : "warn");
+    $("fpgaTag").textContent = s.fpga_online ? "板卡在线" : "未连板/待机";
+    $("fpgaMeta").textContent = `${s.fpga_host} · CMA ${fp.cma_used_mb || 0} MB · 板端 ${fp.total_board_ms || 0} ms`;
+
+    const tot = h.total_pages || 0, vp = h.vlm_done_pages || 0, dp = h.done_pages || 0;
+    const vP = tot ? (vp / tot * 100) : 0, dP = tot ? (dp / tot * 100) : 0;
+    $("vlmProgTxt").textContent = `${vp} / ${tot} 页 (${vP.toFixed(0)}%)`;
+    $("vlmProgBar").style.width = vP.toFixed(1) + "%";
+    $("vlmProgBar").textContent = vP > 10 ? `${vP.toFixed(0)}%` : "";
+    $("doneProgTxt").textContent = `${dp} / ${tot} 页 (${dP.toFixed(0)}%)`;
+    $("doneProgBar").style.width = dP.toFixed(1) + "%";
+    $("doneProgBar").textContent = dP > 10 ? `${dP.toFixed(0)}%` : "";
+    $("stageTxt").textContent = h.current_stage || "就绪";
+    $("runBadge").className = "pill " + (d.running || h.active ? "warn" : (h.phase === "done" ? "ok" : "idle"));
+    $("runBadge").textContent = d.running ? `运行中: ${d.active_mode}` : (h.active ? `外部运行: ${h.mode}` : (h.phase === "done" ? "已完成" : "就绪"));
+    $("timeMeta").textContent = `总耗时 ${(h.elapsed_s||0).toFixed(1)} s · 核心执行 ${(h.exec_s||0).toFixed(1)} s · 均速 ${dp ? ((h.exec_s||0)/dp).toFixed(2) : "--"} s/页`;
+    $("docGrid").innerHTML = (h.docs || []).map(x => `<div class="doc-item ${x.status}">
+      <div style="font-weight:700;font-size:12px">${x.doc}</div>
+      <div class="meta">${x.pages}页 · ${x.status==="done" ? `完成 | 公式 ${x.inline_formulas}/${x.display_formulas}` : (x.status==="running" ? "转写中..." : "排队等待")}</div>
+    </div>`).join("");
+    const cks = h.chunks || [];
+    $("chunkCnt").textContent = `${cks.length} 分块`;
+    $("chunkBody").innerHTML = cks.length ? cks.slice(-8).reverse().map(c =>
+      `<tr><td>${c.doc} #${c.chunk_idx+1}</td><td>${c.pages}</td><td>${c.s0_s}</td><td><b>${c.s1_s}</b></td><td>${c.s2_s}</td><td>${c.s3_s}</td><td>${c.s4_s}</td><td>${c.s5_s}</td></tr>`
+    ).join("") : '<tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr>';
+    $("logCnt").textContent = `${d.logs.length} 行`;
+    if (d.logs.length) { const lb = $("logBox"); lb.textContent = d.logs.join("\n"); lb.scrollTop = lb.scrollHeight; }
+    for (const id of ["btnB1","btnB3","btnV6"]) $(id).disabled = d.running;
+    $("btnStop").disabled = !d.running;
+    drawWave(d.history || []);
+    renderCompare(d.saved_results || {}, d.ref_baselines || {});
+  } catch (e) {}
+}
+poll(); setInterval(poll, 500);
+</script>
+</body>
+</html>
