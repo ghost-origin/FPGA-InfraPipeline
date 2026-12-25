@@ -7,45 +7,37 @@
 ## 一、验收前 60 秒上电与准备清单
 
 1. **接通板卡电源与千兆网线**：确认 PYNQ-Z2 静态网口 IP `192.168.2.99` 可达，笔记本接通原装电源适配器以防电池供电触发显卡降频。
-2. **一键烧录第四版比特流并拉起主方法 `decode_server` 服务**：在 PowerShell 执行以下命令，完成后确认日志出现 `ARMED!`、端口 `:5000` 监听且板载绿灯 `LD0` 以 `1 Hz` 稳定闪烁。
+2. **一键烧录第四版比特流并拉起 `tensor_server v6` 服务**：在 PowerShell 执行以下命令，完成后确认日志出现 `arena=100 MB`、端口 `:5001` 监听且板载绿灯 `LD0` 以 `1 Hz` 稳定闪烁。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -FlashBitstream -StartDecodeServer -VerifySync
+powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -FlashBitstream -StartTensorServer -VerifySync
 ```
 
-3. **启动实时系统占用与双端进度监控看板**：新开一个 PowerShell 窗口运行以下命令，浏览器自动打开 `http://127.0.0.1:8765`，实时显示 `5000 / 5001` 双端口状态、四条硬件波形含琥珀色 `FPGA 占空%`、双端对向合拢进度条，并在运行结束自动退出时无覆盖保存 `<type>_<timestamp>.csv` 与 `.json` 至 `docs/live_traces/`。
+3. **启动纯 MinerU 实时系统占用与流水进度监控看板**：新开一个 PowerShell 窗口运行以下命令，浏览器自动打开 `http://127.0.0.1:8765`，实时显示 `5001` 端口状态、四条硬件波形含琥珀色 `FPGA 占空%`、任务结束瞬时归零，并在运行结束自动退出时无覆盖保存 `<type>_<timestamp>.csv` 与 `.json` 至 `docs/live_traces/`。
 
 ```powershell
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/live_demo_dashboard.py" --port 8765
 ```
 
-## 二、两套独立实机实验的主方法与对照基线演示命令
+## 二、纯原生 MinerU 主方法与对照基线演示命令
 
-1. **实验一：小语言模型生成实验即 `TinyStories-15M` 固定 `64` 分块双端工作窃取，面向单流 `B = 1` 公平口径展示 `93.9%` 连续满载与 `-28.2%` 总耗时缩短**
-   1. 直接在看板第一排 `实验一 · 小语言模型生成` 依次点击 `对照基线：纯 GPU 单流`、`消融基线：GPU+ARM 尾窃取` 与 `主方法：GPU+FPGA 尾窃取`，或在终端分别执行，控制台会逐块实时滚动打印 GPU 头部与 FPGA 尾部生成的英文故事文本：
-
-```powershell
-& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_dual_deque_workstealing.py" --chunks 64 --single-mode ws_gpu_only
-& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_dual_deque_workstealing.py" --chunks 64 --single-mode ws_gpu_fpga
-```
-
-   2. 实机锁版对拍指标：三臂均严格产出 `6144` Token，纯 GPU 耗时 `30.950 s`、GPU 加同板 ARM 窃取 `27.958 s`，开启第四版 PL 硬核连续窃取仅需 **`22.220 s`**，相对纯 GPU 净省 **`8.73 s` 即 `-28.2%` 提速 `1.393x`**、相对同板 ARM 提速 **`1.258x`**，FPGA 连续分担 `17 / 64` 块即 `26.6%` 任务量、有效占空比高达 **`93.9%`** 且 `LD1` 全程常亮。
-
-2. **实验二：MinerU 多模态文档解析实验与低占空比脉冲卸载对比**
-   1. 在看板第二排 `实验二 · MinerU 多模态文档解析` 点击 `主方法：MinerU FPGA 并行流水` 时，看板会自动调用 `deploy_pynq1.ps1` 将板端从 `5000` 端口优雅切换至 `tensor_server` 端口 `5001` 并校验 `CmaFree >= 120000 kB`；如需手动在终端切换，可执行：
+1. **主方法：纯原生三模型同驻高占空 FPGA 流水 `b3_fpga_native`**
+   1. 直接在看板顶部点击蓝色主按钮 `主方法：三模型 FPGA 流水`，或在终端执行下方命令。单板 `37.12 MB` CMA 同驻 `RT-DETR 6L`、`UniMERNet Dec 8L` 与 `Swin L3 6L` 共 `20` 个融合 FFN，90 页实测核心执行 **`158.17 s`** 较串行快 **`1.155x`**、峰值显存 **`7197.6 MB`** 较串行直省 **`982 MB`**、板端实算 **`65.34 s`** 硬件占空 **`41.3%`** 较旧版跃升 **`68.8x`**、板墙效率 **`85.2%`**、等效 Q8 带宽 **`10.91 GB/s`**：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -StartTensorServer -VerifySync
+& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py" --docs all --single-mode b3_fpga_native --vlm-cache-ratio 0.45 --rtdetr-precision w4 --swin-ffn-blocks 6
 ```
 
-   2. 依次对比 `对照基线：MinerU 串行`、`退化对照：MinerU CPU 并行` 与 `主方法：MinerU FPGA 并行流水`，清晰展示两套实验的互补定位：实验一展示纯 Transformer 解码下的 `93.9%` 连续高占空比工作窃取，实验二展示多模态文档解析下的 `578 MB` 显存解耦、零气泡 `99.6%` VLM 满载及反证纯 CPU 崩溃：
+2. **全套对照基线命令：原始串行 `b1_serial`、无 FPGA 解耦对照 `b2_cpu_fixed` 与旧版低占空对照 `b3_fpga_cpm`**
+   1. 在看板顶部可一键点击切换对照基线，或在终端分别执行：
 
 ```powershell
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py" --docs all --single-mode b1_serial
+& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py" --docs all --single-mode b2_cpu_fixed --vlm-cache-ratio 0.45
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py" --docs all --single-mode b3_fpga_cpm --max-ffn-blocks 2 --vlm-cache-ratio 0.20
 ```
 
-   3. 若现场时间紧，将 `--docs all` 改为 `--docs core` 即切换为 `39` 页约 `1` 分钟演示。
+   2. 若现场时间紧，在看板下拉框切换为 `核心集 39 页` 或命令行改用 `--docs core`，单次仅需约 `1` 分钟。
 
 ## 三、现场向老师直观展示加速的四个核心看点
 

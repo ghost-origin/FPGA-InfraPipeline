@@ -41,6 +41,8 @@ def _run_one(
     max_ffn_blocks: int,
     vlm_cache_ratio: float,
     rx_fp16: bool,
+    rtdetr_precision: str = "w4",
+    swin_ffn_blocks: int = 4,
 ) -> None:
     from src.mdtrans_pipe import run_baseline, run_cpm_cpu, run_cpm_fpga
 
@@ -58,6 +60,19 @@ def _run_one(
             pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=vlm_cache_ratio,
             offload_profile="slack", precision="w4", max_ffn_blocks=max_ffn_blocks,
             rx_fp16=rx_fp16, fpga_max_batch=4,
+        )
+    elif mode == "b3_fpga_native":
+        rep = run_cpm_fpga(
+            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=vlm_cache_ratio,
+            offload_profile="native_tier1", precision="w4", max_ffn_blocks=8,
+            rx_fp16=True, fpga_max_batch=None,
+            rtdetr_precision=rtdetr_precision, swin_ffn_blocks=swin_ffn_blocks,
+            first_chunk_pages=4, cpu_num_threads=6,
+        )
+    elif mode == "b2_cpu_fixed":
+        rep = run_cpm_fpga(
+            pdf_paths, out_root, chunk_size=chunk_size, vlm_cache_ratio=vlm_cache_ratio,
+            offload_profile="cpu_fixed", first_chunk_pages=4, cpu_num_threads=6,
         )
     elif mode == "b3_fpga_maxvram":
         rep = run_cpm_fpga(
@@ -85,7 +100,9 @@ def _run_one(
         print(
             f"  FPGA v{fs.get('hw_version', 0)}: ops={fs.get('total_ops', 0)} "
             f"CMA={fs.get('cma_used_mb', 0)}MB board={fs.get('total_board_ms', 0):.1f}ms "
-            f"wall={fs.get('total_wall_ms', 0):.1f}ms equiv_Q8_BW={fs.get('equiv_q8_reuse_bw_gbps', 0):.2f}GB/s"
+            f"wall={fs.get('total_wall_ms', 0):.1f}ms "
+            f"board_duty={fs.get('board_duty_pct', 0):.1f}% wall_duty={fs.get('wall_duty_pct', 0):.1f}% "
+            f"eff={fs.get('board_wall_eff_pct', 0):.1f}% equiv_Q8_BW={fs.get('equiv_q8_reuse_bw_gbps', 0):.2f}GB/s"
         )
 
 
@@ -137,7 +154,10 @@ def main() -> None:
     ap.add_argument("--chunk-size", type=int, default=12)
     ap.add_argument("--max-ffn-blocks", type=int, default=2)
     ap.add_argument("--vlm-cache-ratio", type=float, default=0.20)
+    ap.add_argument("--rtdetr-precision", choices=["w4", "q8"], default="w4")
+    ap.add_argument("--swin-ffn-blocks", type=int, default=4)
     ap.add_argument("--rx-fp16", action="store_true")
+    ap.add_argument("--out-summary", type=str, default="")
     ap.add_argument("--reuse", action="store_true")
     args = ap.parse_args()
 
@@ -146,6 +166,7 @@ def main() -> None:
         _run_one(
             args.single_mode, args.docs, args.chunk_size, out_p,
             args.max_ffn_blocks, args.vlm_cache_ratio, args.rx_fp16,
+            args.rtdetr_precision, args.swin_ffn_blocks,
         )
         return
 

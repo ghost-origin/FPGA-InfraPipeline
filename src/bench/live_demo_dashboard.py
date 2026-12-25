@@ -84,11 +84,9 @@ class TelemetrySampler:
             return False
 
     def _probe_fpga_ports(self) -> tuple[bool, str]:
-        if self._probe_fpga_tcp(5000):
-            return True, f"{self.fpga_host}:5000 (decode_server)"
         if self._probe_fpga_tcp(5001):
             return True, f"{self.fpga_host}:5001 (tensor_server)"
-        return False, f"{self.fpga_host}:5000/5001"
+        return False, f"{self.fpga_host}:5001 (tensor_server)"
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -118,13 +116,10 @@ class TelemetrySampler:
             now = time.time()
             hud_now = read_live_hud()
             ext_fresh = bool(hud_now.get("active")) and (abs(now - float(hud_now.get("updated_ts", 0) or 0)) < 15.0)
-            board_busy = (DEMO_RUNNER.is_running() and DEMO_RUNNER.active_mode in ("b3_fpga_cpm", "ws_gpu_fpga", "ws_gpu_arm", "bench_v6")) or ext_fresh
+            board_busy = (DEMO_RUNNER.is_running() and DEMO_RUNNER.active_mode in ("b3_fpga_native", "b3_fpga_cpm", "bench_v6")) or ext_fresh
             if board_busy:
                 snap["fpga_online"] = True
-                if DEMO_RUNNER.active_mode in ("ws_gpu_fpga", "ws_gpu_arm") or str(hud_now.get("mode", "")).startswith("ws_"):
-                    snap["fpga_host"] = f"{self.fpga_host}:5000 (decode_server)"
-                elif DEMO_RUNNER.active_mode in ("b3_fpga_cpm", "bench_v6"):
-                    snap["fpga_host"] = f"{self.fpga_host}:5001 (tensor_server)"
+                snap["fpga_host"] = f"{self.fpga_host}:5001 (tensor_server)"
             elif now - self._last_fpga_probe >= 4.0 and not DEMO_RUNNER.is_running():
                 self._last_fpga_probe = now
                 online, label = self._probe_fpga_ports()
@@ -135,8 +130,12 @@ class TelemetrySampler:
             el_s = float(hud_now.get("exec_s", 0.0) or hud_now.get("elapsed_s", 0.0) or 0.0)
             g_ch = int(hud_now.get("gpu_done_chunks", 0) or 0)
             b_ch = int(hud_now.get("board_done_chunks", 0) or 0)
+            hud_active = bool(hud_now.get("active")) and hud_now.get("phase") != "done" and (DEMO_RUNNER.is_running() or ext_fresh)
             fpga_duty = round(min(100.0, (b_ms / 1000.0) / el_s * 100.0), 1) if (el_s > 0.2 and fp_h.get("enabled")) else 0.0
+            fpga_live = fpga_duty if (hud_active and fp_h.get("enabled")) else 0.0
             fpga_share = round(b_ch / (g_ch + b_ch) * 100.0, 1) if (g_ch + b_ch > 0 and fp_h.get("enabled")) else 0.0
+            snap["fpga_active"] = bool(hud_active and fp_h.get("enabled"))
+            snap["fpga_live_pct"] = fpga_live
             snap["fpga_duty_pct"] = fpga_duty
             snap["fpga_share_pct"] = fpga_share
             pt = {
@@ -144,7 +143,7 @@ class TelemetrySampler:
                 "vram_pct": round(snap["vram_used_mb"] / max(snap["vram_total_mb"], 1.0) * 100.0, 1),
                 "gpu_util": snap["gpu_util"],
                 "cpu_pct": snap["cpu_pct"],
-                "fpga_pct": fpga_duty,
+                "fpga_pct": fpga_live,
             }
             with self.lock:
                 self.latest = snap
@@ -189,12 +188,10 @@ class DemoRunner:
                 "b2_cpu_cpm": tb["baselines"]["b2_cpu_cpm"],
                 "b3_fpga_cpm": q8,
             }
-        except Exception:
-            pass
-        try:
-            ws_p = ROOT / "docs" / "bench_dual_deque_workstealing.json"
-            if ws_p.exists():
-                self.ref_baselines["worksteal"] = json.loads(ws_p.read_text(encoding="utf-8"))
+            for key, fn in (("b3_fpga_native", "bench_mineru_native_tier1.json"), ("b2_cpu_fixed", "bench_mineru_cpu_fixed.json")):
+                fp = ROOT / "docs" / fn
+                if fp.exists():
+                    self.ref_baselines[key] = json.loads(fp.read_text(encoding="utf-8"))
         except Exception:
             pass
 
@@ -203,10 +200,10 @@ class DemoRunner:
             return self._launching or (self.proc is not None and self.proc.poll() is None)
 
     def _ensure_board_port(self, mode: str) -> bool:
-        req = 5000 if mode in ("ws_gpu_fpga", "ws_gpu_arm") else (5001 if mode in ("b3_fpga_cpm", "bench_v6") else 0)
+        req = 5001 if mode in ("b3_fpga_native", "b3_fpga_cpm", "bench_v6") else 0
         if req == 0 or SAMPLER._probe_fpga_tcp(req):
             return True
-        flag = "-StartDecodeServer" if req == 5000 else "-StartTensorServer"
+        flag = "-StartTensorServer"
         sw_cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File",
                   str(ROOT / "pynq" / "src" / "scripts" / "deploy_pynq1.ps1"),
                   "-SkipModels", "-SkipBuild", flag]
@@ -231,27 +228,24 @@ class DemoRunner:
             env["MINERU_LIVE_HUD_JSON"] = str(HUD_PATH)
             if mode == "bench_v6":
                 cmd = [py, str(ROOT / "src" / "bench" / "bench_v6_features.py")]
-            elif mode in ("ws_gpu_only", "ws_gpu_arm", "ws_gpu_fpga"):
-                n_ch = "16" if docs == "core" else "64"
-                docs = n_ch
-                cmd = [py, str(ROOT / "src" / "bench" / "bench_dual_deque_workstealing.py"),
-                       "--chunks", n_ch, "--single-mode", mode]
-            elif mode in ("b1_serial", "b3_fpga_cpm", "b2_cpu_cpm"):
+            elif mode in ("b1_serial", "b2_cpu_fixed", "b3_fpga_native", "b3_fpga_cpm", "b2_cpu_cpm"):
                 cmd = [py, str(ROOT / "src" / "bench" / "bench_three_baselines.py"),
                        "--docs", docs, "--single-mode", mode]
-                if mode == "b3_fpga_cpm":
+                if mode == "b3_fpga_native":
+                    cmd += ["--vlm-cache-ratio", "0.45", "--rtdetr-precision", "w4", "--swin-ffn-blocks", "6"]
+                elif mode == "b2_cpu_fixed":
+                    cmd += ["--vlm-cache-ratio", "0.45"]
+                elif mode == "b3_fpga_cpm":
                     cmd += ["--max-ffn-blocks", "2", "--vlm-cache-ratio", "0.20"]
             else:
                 return False, f"未知模式: {mode}"
             HUD_PATH.parent.mkdir(parents=True, exist_ok=True)
-            is_ws = mode.startswith("ws_")
-            tot_n = int(docs) if is_ws else (39 if docs == "core" else 90)
+            tot_n = 39 if docs == "core" else 90
             init_hud = {
-                "active": True, "kind": "worksteal" if is_ws else "mineru", "mode": mode, "phase": "init",
+                "active": True, "kind": "mineru", "mode": mode, "phase": "init",
                 "docs_group": docs, "total_pages": tot_n, "vlm_done_pages": 0, "done_pages": 0,
-                "total_chunks": tot_n if is_ws else 0, "gpu_done_chunks": 0, "board_done_chunks": 0,
                 "current_doc": "", "current_stage": f"正在启动 {mode} 子进程并加载模型",
-                "docs": [], "chunks": [], "fpga": {"enabled": mode in ("b3_fpga_cpm", "ws_gpu_fpga")},
+                "docs": [], "chunks": [], "fpga": {"enabled": mode in ("b3_fpga_native", "b3_fpga_cpm")},
                 "elapsed_s": 0.0, "exec_s": 0.0, "updated_ts": time.time(),
             }
             HUD_PATH.write_text(json.dumps(init_hud, ensure_ascii=False), encoding="utf-8")
@@ -289,6 +283,13 @@ class DemoRunner:
                     self.logs.append(s)
         rc = proc.wait()
         hud = read_live_hud()
+        if hud.get("active"):
+            hud["active"] = False
+            hud["phase"] = "done" if rc == 0 else "stopped"
+            try:
+                HUD_PATH.write_text(json.dumps(hud, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
         with SAMPLER.lock:
             TRACE_RECORDER.append(dict(SAMPLER.latest), hud)
         rel_csv, rel_json, cnt = TRACE_RECORDER.finish_and_save(rc, hud)

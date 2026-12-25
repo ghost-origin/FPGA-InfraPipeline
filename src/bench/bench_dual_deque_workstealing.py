@@ -359,10 +359,11 @@ def main() -> None:
             raise ValueError(f"Unsupported mode: {m}")
         s = arms[m]
         print(f"[{m.upper()}] wall={s['wall_s']:.3f}s | gpu={s['gpu_chunks']}ch board={s['board_chunks']}ch | duty={s['board_duty_pct']:.1f}% | toks={s['total_tokens']} ({s['aggregate_tps']:.2f} tok/s)")
-        time.sleep(1.2)  # Out-of-timer boundary so live dashboard flushes separate per-arm trace files
+        if not args.single_mode:
+            time.sleep(1.2)  # Out-of-timer boundary so live dashboard flushes separate per-arm trace files
 
     alignment = {}
-    if "ws_gpu_fpga" in arms and not args.skip_align:
+    if "ws_gpu_fpga" in arms and not args.skip_align and not args.single_mode:
         alignment = verify_stolen_vs_arm_q8(eng, chunks_map, fpga_res, ref_fp32, args.max_new, args.host, args.port)
         print(f"[ALIGN] FPGA_Q8 vs ARM_Q8 = {alignment['fpga_vs_arm_q8_matched']}/{alignment['fpga_vs_arm_q8_total']} ({alignment['fpga_vs_arm_q8_pct']:.3f}%) | vs FP32 = {alignment['fpga_vs_gpu_fp32_pct']:.2f}%")
 

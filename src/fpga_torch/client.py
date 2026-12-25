@@ -243,11 +243,13 @@ class FpgaDevice:
         timeout: float = 30.0,
         max_workers: int = 2,
         rx_fp16: bool = False,
+        rx_fp16_min_elems: int = 32768,
     ) -> None:
         self.host = host
         self.port = port
         self.timeout = timeout
         self.rx_fp16 = rx_fp16
+        self.rx_fp16_min_elems = int(rx_fp16_min_elems)
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fpga_rpc")
@@ -291,6 +293,9 @@ class FpgaDevice:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+    def _use_rx_fp16(self, batch_size: int, out_f: int) -> bool:
+        return bool(self.rx_fp16 and (batch_size * out_f >= self.rx_fp16_min_elems))
 
     def _drop_conn_locked(self) -> None:
         if self._sock is not None:
@@ -526,11 +531,11 @@ class FpgaDevice:
                 return torch.empty((0,), dtype=torch.int64)
             return torch.empty((0, out_f), dtype=torch.float32)
 
-        use_fp16 = self.rx_fp16 and act_mode != ACT_ARGMAX
+        use_fp16 = self._use_rx_fp16(batch_size, out_f) and act_mode != ACT_ARGMAX
         flags = (1 if apply_bias else 0) | (TFLAG_RX_FP16 if use_fp16 else 0)
         x_view = pack_input_q8_view(x_2d, pad_in)
-        t0 = time.perf_counter()
         with self._lock:
+            t0 = time.perf_counter()
             if expected_epoch is not None and expected_epoch != self._pool_epoch:
                 raise FpgaInvalidHandleError(
                     f"Stale weight handle={handle_id}: epoch {expected_epoch} != {self._pool_epoch}"
@@ -584,10 +589,11 @@ class FpgaDevice:
             return torch.empty((0, final_out_f), dtype=torch.float32)
 
         op_bytes = b"".join(struct.pack(_GRAPH_OP_FMT, *op) for op in ops)
-        flags = TFLAG_RX_FP16 if self.rx_fp16 else 0
+        use_fp16 = self._use_rx_fp16(batch_size, final_out_f)
+        flags = TFLAG_RX_FP16 if use_fp16 else 0
         x_view = pack_input_q8_view(x_2d, in_f_pad)
-        t0 = time.perf_counter()
         with self._lock:
+            t0 = time.perf_counter()
             if expected_epoch is not None and expected_epoch != self._pool_epoch:
                 raise FpgaInvalidHandleError(
                     f"Stale graph handles: epoch {expected_epoch} != {self._pool_epoch}"
@@ -605,7 +611,7 @@ class FpgaDevice:
                 )
                 raise_for_status(status, f"FPGA exec_graph failed ops={len(ops)}")
                 out_t = _recv_output_tensor(
-                    sock, out_bytes, batch_size, last_pad_out, final_out_f, self.rx_fp16
+                    sock, out_bytes, batch_size, last_pad_out, final_out_f, use_fp16
                 )
             except (OSError, ConnectionError) as exc:
                 self._drop_conn_locked()
@@ -674,10 +680,11 @@ class FpgaDevice:
         if meta is None:
             raise FpgaInvalidHandleError(f"Unknown or cleared graph_id={graph_id}")
         _, in_f_pad = meta
-        flags = TFLAG_RX_FP16 if self.rx_fp16 else 0
+        use_fp16 = self._use_rx_fp16(batch_size, final_out_f)
+        flags = TFLAG_RX_FP16 if use_fp16 else 0
         x_view = pack_input_q8_view(x_2d, in_f_pad)
-        t0 = time.perf_counter()
         with self._lock:
+            t0 = time.perf_counter()
             if expected_epoch is not None and expected_epoch != self._pool_epoch:
                 raise FpgaInvalidHandleError(
                     f"Stale graph_id={graph_id}: epoch {expected_epoch} != {self._pool_epoch}"
@@ -697,7 +704,7 @@ class FpgaDevice:
                 )
                 raise_for_status(status, f"FPGA exec_reg_graph failed gid={graph_id}")
                 out_t = _recv_output_tensor(
-                    sock, out_bytes, batch_size, last_pad_out, final_out_f, self.rx_fp16
+                    sock, out_bytes, batch_size, last_pad_out, final_out_f, use_fp16
                 )
             except (OSError, ConnectionError) as exc:
                 self._drop_conn_locked()
