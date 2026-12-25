@@ -1,0 +1,111 @@
+{
+  "cma_used_mb": 76.64,
+  "weight_count": 57,
+  "load_ms": 4615.04,
+  "swin_cpu_ms_8crops": 1452.16,
+  "exact_match": 7,
+  "total_formulas": 8,
+  "pl_batches": [
+    {
+      "pl_us": 8837374,
+      "ps_us": 9706352,
+      "total_us": 18556793,
+      "steps": 197,
+      "total_tokens": 549,
+      "wall_ms": 18577.696199994534,
+      "tx_bytes": 774168,
+      "rx_bytes": 2236
+    },
+    {
+      "pl_us": 1542150,
+      "ps_us": 1360989,
+      "total_us": 2913950,
+      "steps": 28,
+      "total_tokens": 67,
+      "wall_ms": 2932.7625000150874,
+      "tx_bytes": 774168,
+      "rx_bytes": 308
+    }
+  ],
+  "pl_disp_20step": {
+    "pl_us": 1196850,
+    "ps_us": 1285092,
+    "total_us": 2493011,
+    "steps": 20,
+    "total_tokens": 80,
+    "wall_ms": 2511.707400029991,
+    "tx_bytes": 774168,
+    "rx_bytes": 360
+  },
+  "arm_cached_neon_disp_20step": {
+    "pl_us": 0,
+    "ps_us": 23815021,
+    "total_us": 23825829,
+    "steps": 20,
+    "total_tokens": 80,
+    "wall_ms": 23843.920700019225,
+    "tx_bytes": 774168,
+    "rx_bytes": 360
+  },
+  "arm_cached_neon_inl_full": {
+    "pl_us": 0,
+    "ps_us": 30140386,
+    "total_us": 30150918,
+    "steps": 28,
+    "total_tokens": 67,
+    "wall_ms": 30170.567900000606,
+    "tx_bytes": 774168,
+    "rx_bytes": 308
+  },
+  "same_chip_speedup_disp20": 9.56,
+  "same_chip_speedup_inl": 10.35,
+  "pl_time_share_pct": 47.62,
+  "samples": [
+    {
+      "ref": "( { \\bf q } _ { 1 } , { \\bf p } _ { 1 } ) = ( { \\bf q } _ { 0 } , { \\bf p } _ { 0 } ) + \\int _ { t _ { 0 } } ^ { t _ { 1 } } { \\bf S } ( { \\bf q } , { \\bf p } ) d t",
+      "fpga": "( { \\bf q } _ { 1 } , { \\bf p } _ { 1 } ) = ( { \\bf q } _ { 0 } , { \\bf p } _ { 0 } ) + \\int _ { t _ { 0 } } ^ { t _ { 1 } } { \\bf S } ( { \\bf q } , { \\bf p } ) d t",
+      "exact": true
+    },
+    {
+      "ref": "{ \\frac { d \\mathbf { q } } { d t } } = { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { p } } } , \\quad { \\frac { d \\mathbf { p } } { d t } } = - { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { q } } } .",
+      "fpga": "{ \\frac { d \\mathbf { q } } { d t } } = { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { p } } } , \\quad { \\frac { d \\mathbf { p } } { d t } } = - { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { q } } } .",
+      "exact": true
+    },
+    {
+      "ref": "\\mathcal { L } _ { H N N } = \\left\\| \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { p } } - \\frac { \\partial \\mathbf { q } } { \\partial t } \\right\\| _ { 2 } + \\left\\| \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { q } } + \\frac { \\partial \\mathbf { p } } { \\partial t } \\right\\| _ { 2 }",
+      "fpga": "\\mathcal { L } _ { H N N } = \\left. \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { p } } - \\frac { \\partial \\mathbf { q } } { \\partial t } \\right. _ { 2 } + \\left. \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { q } } + \\frac { \\partial \\mathbf { p } } { \\partial t } \\right. _ { 2 }",
+      "exact": false
+    },
+    {
+      "ref": "\\mathcal { H } = \\frac { 1 } { 2 } k q ^ { 2 } + \\frac { p ^ { 2 } } { 2 m }",
+      "fpga": "\\mathcal { H } = \\frac { 1 } { 2 } k q ^ { 2 } + \\frac { p ^ { 2 } } { 2 m }",
+      "exact": true
+    },
+    {
+      "ref": "q ^ { 2 } + p ^ { \\bar { 2 } }",
+      "fpga": "q ^ { 2 } + p ^ { \\bar { 2 } }",
+      "exact": true
+    },
+    {
+      "ref": "t _ { 0 }",
+      "fpga": "t _ { 0 }",
+      "exact": true
+    },
+    {
+      "ref": "t _ { 1 }",
+      "fpga": "t _ { 1 }",
+      "exact": true
+    },
+    {
+      "ref": "1 9 ^ { \\mathrm { t h } }",
+      "fpga": "1 9 ^ { \\mathrm { t h } }",
+      "exact": true
+    }
+  ],
+  "arm_inl_matches_fpga": [
+    true,
+    true,
+    true,
+    true
+  ]
+}

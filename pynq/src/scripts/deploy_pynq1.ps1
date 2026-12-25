@@ -24,6 +24,7 @@ $CppFiles = @(
     "gemv_backend.hpp",
     "fpga_gemv_driver.hpp",
     "compact_graph_engine.hpp",
+    "unimer_decoder_engine.hpp",
     "llama_engine.hpp",
     "decode_server.cpp",
     "tensor_server.cpp",
@@ -131,8 +132,8 @@ if (-not $SkipBuild) {
 }
 
 if ($StartTensorServer) {
-    Write-Host "[5.5/6] Starting tensor_server on port $TensorPort with ${CmaMb} MB CMA (auto-fallback 80 MB if fragmented)..."
-    $startCmd = "echo xilinx | sudo -S bash -c 'OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb $CmaMb > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &'; sleep 1.2; if ! ss -tln | grep -q ':$TensorPort '; then echo xilinx | sudo -S bash -c 'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb 80 > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &'; sleep 1.2; fi; cat /home/xilinx/llm_infra/tensor_server.log; ps -ef | grep '[t]ensor_server'; ss -tln | grep ':$TensorPort '"
+    Write-Host "[5.5/6] Starting tensor_server on port $TensorPort with ${CmaMb} MB CMA (xlnk_reset + ladder fallback)..."
+    $startCmd = "echo xilinx | sudo -S bash -c 'sync; echo 3 > /proc/sys/vm/drop_caches'; echo xilinx | sudo -S python3 -c 'from pynq import Xlnk; Xlnk().xlnk_reset()'; for mb in $CmaMb 96 92 88 80; do echo xilinx | sudo -S bash -c `"OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb `$mb > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &`"; sleep 1.2; ss -tln | grep -q ':$TensorPort ' && break; done; cat /home/xilinx/llm_infra/tensor_server.log; ps -ef | grep '[t]ensor_server'; ss -tln | grep ':$TensorPort '"
     ssh $BoardHost $startCmd
     if ($LASTEXITCODE -ne 0) { throw "tensor_server failed to start or is not listening on port $TensorPort" }
 }

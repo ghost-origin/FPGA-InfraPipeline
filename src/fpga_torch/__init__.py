@@ -15,6 +15,7 @@ from .exceptions import (
 )
 from .nn import (
     CompactSubgraph,
+    FpgaConv2d,
     FpgaGRU,
     FpgaLayerNorm,
     FpgaLinear,
@@ -23,7 +24,7 @@ from .nn import (
     Q8Linear,
     sync_model_weights,
 )
-from .offload import OffloadReport, offload_ccpn_anchor, offload_module, restore_module
+from .offload import OffloadReport, offload_ccpn_anchor, offload_conv2d, offload_module, restore_module
 from .quant import (
     pack_input_q8_batch,
     pack_weight_q8_4ch,
@@ -58,6 +59,7 @@ __all__ = [
     "DeviceTelemetry",
     "FpgaConfigError",
     "FpgaConnectionError",
+    "FpgaConv2d",
     "FpgaDevice",
     "FpgaError",
     "FpgaGRU",
@@ -76,6 +78,7 @@ __all__ = [
     "PingInfo",
     "Q8Linear",
     "offload_ccpn_anchor",
+    "offload_conv2d",
     "offload_module",
     "pack_input_q8_batch",
     "pack_weight_q8_4ch",

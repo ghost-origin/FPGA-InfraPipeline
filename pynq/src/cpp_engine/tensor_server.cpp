@@ -29,10 +29,15 @@
 #include "fpga_gemv_driver.hpp"
 #include "gemv_backend.hpp"
 #include "tensor_protocol.hpp"
+#include "unimer_decoder_engine.hpp"
 
 using namespace fpga_tensor;
 using namespace pynq_llm;
 using Clock = std::chrono::steady_clock;
+
+#ifdef USE_PYNQ_FPGA_CMA
+static UnimerDecoderEngine g_unimer;
+#endif
 
 static volatile bool g_running = true;
 static int g_listen_fd = -1;
@@ -650,6 +655,7 @@ static void handle_client(int cfd) {
         if (hdr.cmd == TCMD_RESET_POOL) {
             auto t0 = Clock::now();
             drv.reset_pool();
+            g_unimer.loaded = false;
             graph_reg_.clear();
             compact_eng.clear();
             StatusResp resp{
@@ -1018,6 +1024,72 @@ static void handle_client(int cfd) {
             if (!send_exec_output(cfd, t0, rx_fp16, out_buf, fp16_buf, req_id, false)) return;
             continue;
         }
+
+        if (hdr.cmd == TCMD_UNIMER_LOAD) {
+            auto t0 = Clock::now();
+            bool reset_p = (hdr.arg0 != 0);
+            size_t plen = hdr.arg1;
+            if (plen == 0 || plen > 1024) {
+                StatusResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            std::string mdir(plen, '\0');
+            if (!recv_exact(cfd, mdir.data(), plen)) return;
+            if (reset_p) { graph_reg_.clear(); compact_eng.clear(); }
+            bool ok = g_unimer.load(drv, mdir, reset_p);
+            StatusResp resp{ok ? STATUS_OK : STATUS_ERR_OOM,
+                            static_cast<uint32_t>(drv.cma_used_bytes() / 1024),
+                            static_cast<uint32_t>(drv.handle_count()), us_since(t0)};
+            if (!send_exact(cfd, &resp, sizeof(resp))) return;
+            continue;
+        }
+
+        if (hdr.cmd == TCMD_UNIMER_DECODE_B4) {
+            int bsz = static_cast<int>(hdr.arg0), src_len = static_cast<int>(hdr.arg1), max_steps = static_cast<int>(hdr.arg2);
+            bool use_fpga = (hdr.arg3 & UFLAG_USE_FPGA) != 0, in_fp16 = (hdr.arg3 & UFLAG_IN_FP16) != 0;
+            if (!g_unimer.loaded || bsz < 1 || bsz > UMD_MAX_B || src_len < 1 || src_len > UMD_MAX_SRC) {
+                UnimerDecodeResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0, 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            const size_t n_in = static_cast<size_t>(bsz) * src_len * UMD_D;
+            const size_t rx_bytes = n_in * (in_fp16 ? sizeof(uint16_t) : sizeof(float));
+            rx_buf.resize(rx_bytes);
+            if (!recv_exact(cfd, rx_buf.data(), rx_bytes)) return;
+            auto t0 = Clock::now();
+            const float* x_ptr = nullptr;
+            if (in_fp16) {
+                x_f32_tmp.resize(n_in);
+                const uint16_t* hp = reinterpret_cast<const uint16_t*>(rx_buf.data());
+                for (size_t i = 0; i < n_in; ++i) x_f32_tmp[i] = f16_to_f32(hp[i]);
+                x_ptr = x_f32_tmp.data();
+            } else {
+                x_ptr = reinterpret_cast<const float*>(rx_buf.data());
+            }
+            std::vector<std::vector<int32_t>> seqs;
+            uint32_t pl_us = 0, ps_us = 0, steps = 0;
+            if (!g_unimer.decode_batch(drv, x_ptr, bsz, src_len, max_steps, use_fpga, seqs, pl_us, ps_us, steps)) {
+                UnimerDecodeResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, us_since(t0), 0, 0};
+                send_exact(cfd, &resp, sizeof(resp));
+                return;
+            }
+            uint32_t tot_tok = 0;
+            for (int b = 0; b < bsz; ++b) tot_tok += static_cast<uint32_t>(seqs[b].size());
+            out_buf.resize((static_cast<size_t>(bsz) + tot_tok) * sizeof(uint32_t));
+            uint32_t* lp = reinterpret_cast<uint32_t*>(out_buf.data());
+            int32_t* tp = reinterpret_cast<int32_t*>(out_buf.data() + static_cast<size_t>(bsz) * sizeof(uint32_t));
+            for (int b = 0; b < bsz; ++b) {
+                lp[b] = static_cast<uint32_t>(seqs[b].size());
+                if (!seqs[b].empty()) {
+                    std::memcpy(tp, seqs[b].data(), seqs[b].size() * sizeof(int32_t));
+                    tp += seqs[b].size();
+                }
+            }
+            UnimerDecodeResp resp{STATUS_OK, pl_us, ps_us, us_since(t0), steps, tot_tok};
+            if (!send_exact_2(cfd, &resp, sizeof(resp), out_buf.data(), out_buf.size())) return;
+            continue;
+        }
 #endif
         StatusResp resp{STATUS_ERR_BAD_CMD, 0, 0, 0};
         send_exact(cfd, &resp, sizeof(resp));
@@ -1046,8 +1118,12 @@ int main(int argc, char** argv) {
     return 1;
 #endif
 
-    std::signal(SIGINT, handle_sig);
-    std::signal(SIGTERM, handle_sig);
+    struct sigaction sa{};
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
     std::signal(SIGPIPE, SIG_IGN);
 
     int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1070,12 +1146,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_listen_fd = sfd;
-    std::printf("[LISTEN] PYNQ-Z2 Tensor Server v6 listening on 0.0.0.0:%d (arena=%zu MB)\n", port, cma_mb);
+    std::printf("[LISTEN] PYNQ-Z2 Tensor Server v7 listening on 0.0.0.0:%d (arena=%zu MB)\n", port, cma_mb);
     std::fflush(stdout);
 
     while (g_running) {
         int cfd = ::accept(sfd, nullptr, nullptr);
-        if (cfd < 0) continue;
+        if (cfd < 0) { if (!g_running) break; continue; }
         handle_client(cfd);
         ::close(cfd);
     }

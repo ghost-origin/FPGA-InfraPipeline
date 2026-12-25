@@ -76,8 +76,8 @@
 <div class="wrap">
   <div class="topbar" style="margin-bottom:10px">
     <div class="title">
-      <h1>PYNQ-Z2 Zynq-7020 FPGA 纯硬件版面解析与公式识别实时看板</h1>
-      <div class="sub">零 GPU VLM 独立运行 · 四组原生神经网络算子 78.32 MB CMA 同驻 · 实时 FPGA 负载波形与左右分栏 PDF 标注预览</div>
+      <h1>PYNQ-Z2 Zynq-7020 FPGA 纯硬件版面解析与闭环公式识别实时看板</h1>
+      <div class="sub">零 GPU VLM · 8 层公式解码器与 lm_head 76.64 MB 片上闭环仅头尾两次通信 · 同驻 RT-DETR 6L 与 HGNetv2 stages.3 共约 82 MB CMA</div>
     </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <button id="btnDemo" class="fpga" onclick="startDemo()">纯 FPGA 高占空解析 (零GPU)</button>
@@ -152,7 +152,7 @@
           <option value="samples/02_hamiltonian_nn_16p.pdf">02_hamiltonian_nn_16p.pdf</option>
         </select>
         <label style="font-size:11.5px;color:var(--sub);display:inline-flex;align-items:center;gap:4px">
-          <input type="checkbox" id="chkLmHead" checked /> 启用 lm_head Q8 片上 Argmax (78 MB CMA)
+          <input type="checkbox" id="chkLmHead" checked /> 启用板内 8 层闭环解码 (仅头尾两次通信 · 路线甲)
         </label>
         <a id="lnkAnnPdf" class="link-btn" href="#" target="_blank" style="display:none">打开完整标注 PDF</a>
         <a id="lnkSumMd" class="link-btn" href="#" target="_blank" style="display:none">打开公式摘要 MD</a>
@@ -341,24 +341,26 @@ function renderDemoViewer(hud, refs, isRunning) {
 }
 
 function renderCompare(saved, refs) {
-  const d = saved.fpga_pure_demo || refs.fpga_pure_demo;
+  const d = saved.fpga_pure_demo || refs.fpga_route_a || refs.fpga_pure_demo;
   if (!d) return;
-  const fs = d.fpga_stats || {};
+  const fs = d.fpga_stats || {}, sc = refs.same_chip_pl_vs_arm || {};
   const tag = saved.fpga_pure_demo ? '<span class="pill ok">本场实测</span>' : '<span class="pill idle">锁版参考</span>';
+  const spTxt = sc.same_chip_speedup_disp20 ? `${sc.same_chip_speedup_disp20}x (行间) / ${sc.same_chip_speedup_inl || "--"}x (行内)` : "待实测";
+  const netMb = ((fs.total_tx_mb || 0) + (fs.total_rx_mb || 0)).toFixed(1);
   $("cmpSource").textContent = `${d.doc || "02_hamiltonian_nn_16p"} · 零 GPU VLM · Zynq-7020 100 MHz WNS +0.435 ns`;
   $("cmpGrid").innerHTML = `
-    <div class="cmp-box"><div class="kv"><b>Zynq-7020 单板 CMA 权重布局</b><span class="pill ok">${fs.cma_used_mb || 78.32} / 100 MB</span></div>
-      <div class="kv"><span>RT-DETR 6L + UniMERNet Dec 8L</span><b>1.69 + 20.25 MB (W4A8)</b></div>
-      <div class="kv"><span>Swin L3 6L + lm_head Argmax</span><b>15.19 MB W4 + 41.20 MB Q8</b></div>
-      <div class="kv"><span>常驻模型参数 / 硬件算子数</span><b>${fs.params_offloaded_m || 107.61} M / ${fs.total_ops || 10339} ops</b></div></div>
-    <div class="cmp-box best"><div class="kv"><b>纯 FPGA 高占空硬件性能</b>${tag}</div>
-      <div class="kv"><span>板端硬件占空 / RPC 墙钟占空</span><b style="color:var(--teal-tx)">${fs.board_duty_pct || 70.3}% / ${fs.wall_duty_pct || 75.4}%</b></div>
-      <div class="kv"><span>纯 PL 板端实算 / 板墙计算效率</span><b style="color:var(--teal-tx)">${((fs.total_board_ms||131410)/1000).toFixed(2)} s / ${fs.board_wall_eff_pct || 93.2}%</b></div>
-      <div class="kv"><span>等效 Q8 带宽 / GPU 显存占用</span><b style="color:var(--teal-tx)">${fs.equiv_q8_reuse_bw_gbps || 9.81} GB/s / 0.0 MB</b></div></div>
-    <div class="cmp-box"><div class="kv"><b>文档解析与公式识别产出</b><span class="pill ok">${d.total_pages || 16} 页完成</span></div>
-      <div class="kv"><span>核心执行 / 总耗时</span><b>${d.exec_s || "--"} s / ${d.total_wall_s || "--"} s</b></div>
-      <div class="kv"><span>版面区域检出 / 公式总数</span><b style="color:var(--blue)">${d.total_layout_boxes || 329} 框 / ${(d.inline_formulas||95)}+${(d.display_formulas||7)} 式</b></div>
-      <div class="kv"><span>硬件核规格 / 时序违例</span><b style="color:var(--teal-tx)">v4 4xAXI-HP · 0 / 146,699</b></div></div>`;
+    <div class="cmp-box"><div class="kv"><b>Zynq-7020 单板 CMA 权重布局</b><span class="pill ok">${fs.cma_used_mb || 81.9} / 100 MB</span></div>
+      <div class="kv"><span>闭环 8L 解码器 + lm_head Q8</span><b>76.64 MB (81 矩阵全 PL)</b></div>
+      <div class="kv"><span>RT-DETR 6L + HGNetv2 stages.3</span><b>1.69 + 3.56 MB (W4A8)</b></div>
+      <div class="kv"><span>常驻参数 / 硬件算子总调用</span><b>${fs.params_offloaded_m || 110.39} M / ${fs.total_ops || "--"} ops</b></div></div>
+    <div class="cmp-box best"><div class="kv"><b>纯 PL 闭环加速与同芯片对比</b>${tag}</div>
+      <div class="kv"><span>纯 PL 时间占比 / PS 胶水占比</span><b style="color:var(--teal-tx)">${fs.pl_share_pct || "--"}% / ${(100-(fs.pl_share_pct||0)).toFixed(1)}%</b></div>
+      <div class="kv"><span>同芯片 PL 对比缓存 ARM NEON</span><b style="color:var(--teal-tx)">${spTxt}</b></div>
+      <div class="kv"><span>闭环批数(头尾2次) / 总网流</span><b style="color:var(--teal-tx)">${fs.unimer_batches || "--"} 批 / ${netMb} MB</b></div></div>
+    <div class="cmp-box"><div class="kv"><b>端到端解析产出与占空比</b><span class="pill ok">${d.total_pages || 16} 页完成</span></div>
+      <div class="kv"><span>板端占空 / PC 未掩蔽占比</span><b style="color:var(--teal-tx)">${fs.board_duty_pct || "--"}% / ${fs.pc_unhidden_pct || "--"}%</b></div>
+      <div class="kv"><span>核心执行 / GPU 显存占用</span><b>${d.exec_s || "--"} s / 0.0 MB</b></div>
+      <div class="kv"><span>版面区域检出 / 公式总数</span><b style="color:var(--blue)">${d.total_layout_boxes || "--"} 框 / ${(d.inline_formulas||0)}+${(d.display_formulas||0)} 式</b></div></div>`;
 }
 
 async function poll() {
@@ -394,10 +396,11 @@ async function poll() {
       $("fpgaTag").className = "pill idle";
       $("fpgaTag").textContent = s.fpga_online ? "已停机/待机" : "未连板/待机";
     }
-    $("fpgaMeta").textContent = `${s.fpga_host} · CMA ${fp.cma_used_mb || 0} MB · ${(fp.total_board_ms || 0).toFixed(0)} ms · ${ops} ops`;
+    const plSh = fp.pl_share_pct ? ` · PL ${fp.pl_share_pct}%` : "";
+    $("fpgaMeta").textContent = `${s.fpga_host} · CMA ${fp.cma_used_mb || 0} MB · ${(fp.total_board_ms || 0).toFixed(0)} ms${plSh} · ${ops} ops`;
 
-    $("p1Lbl").textContent = "阶段 S2 版面检测 (PP-DocLayoutV2 + FPGA RT-DETR 6L)";
-    $("p2Lbl").textContent = "阶段 S3 公式识别与实时标注 (UniMERNet + FPGA 8L/Swin/lm_head)";
+    $("p1Lbl").textContent = "阶段 S2 版面检测 (PP-DocLayoutV2 + FPGA RT-DETR 6L + stages.3 Conv)";
+    $("p2Lbl").textContent = "阶段 S3 公式识别与实时标注 (板内 8 层闭环解码 + lm_head Q8 Argmax)";
     const tot = h.total_pages || 0, vp = h.vlm_done_pages || 0, dp = h.done_pages || 0;
     const vP = tot ? (vp / tot * 100) : 0, dP = tot ? (dp / tot * 100) : 0;
     $("vlmProgTxt").textContent = `${vp} / ${tot} 页 (${vP.toFixed(0)}%)`;

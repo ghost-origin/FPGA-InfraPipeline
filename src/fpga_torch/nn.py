@@ -864,3 +864,88 @@ def _copy_gru_proj(gru: nn.GRU, kind: str, lidx: int) -> nn.Linear:
         if b is not None:
             lin.bias.copy_(b.detach().cpu())
     return lin
+
+
+
+class FpgaConv2d(nn.Module):
+    """Drop-in dense Conv2d (+ optional folded BatchNorm & on-chip act) executed on PYNQ-Z2 GEMM."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: tuple[int, int],
+        stride: tuple[int, int],
+        padding: tuple[int, int],
+        device: FpgaDevice,
+        w_2d: torch.Tensor,
+        b_1d: torch.Tensor | None = None,
+        act: str | None = None,
+        precision: str = "w4",
+    ) -> None:
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
+        self.kernel_size = (int(kernel_size[0]), int(kernel_size[1]))
+        self.stride = (int(stride[0]), int(stride[1]))
+        self.padding = (int(padding[0]), int(padding[1]))
+        self.in_features = self.in_channels * self.kernel_size[0] * self.kernel_size[1]
+        self.fpga_device = device
+        self.act_name = "linear" if act is None else str(act)
+        self.act_mode = resolve_act_mode(act)
+        self.precision = validate_precision(precision)
+        self._has_bias = b_1d is not None
+        hid, pad_in, pad_out, orig_out = device.load_weight(w_2d, b_1d, precision=self.precision)
+        self.handle_id, self.pad_in, self.pad_out, self.orig_out = hid, pad_in, pad_out, orig_out
+        self._pool_epoch = device.pool_epoch
+        self.fpga_calls = 0
+
+    @classmethod
+    def from_conv2d(
+        cls,
+        conv: nn.Conv2d,
+        device: FpgaDevice,
+        bn: nn.Module | None = None,
+        act: str | None = None,
+        precision: str = "w4",
+    ) -> "FpgaConv2d":
+        if conv.groups != 1 or conv.dilation != (1, 1):
+            raise FpgaConfigError(f"FpgaConv2d requires groups=1, dilation=1; got groups={conv.groups}")
+        kh, kw = int(conv.kernel_size[0]), int(conv.kernel_size[1])
+        w_2d = conv.weight.detach().to(device="cpu", dtype=torch.float32).reshape(conv.out_channels, -1).clone()
+        b_1d = conv.bias.detach().to(device="cpu", dtype=torch.float32).clone() if conv.bias is not None else None
+        if bn is not None and hasattr(bn, "running_mean") and hasattr(bn, "running_var"):
+            eps = float(getattr(bn, "eps", 1e-5))
+            rm = bn.running_mean.detach().to(device="cpu", dtype=torch.float32)
+            rv = bn.running_var.detach().to(device="cpu", dtype=torch.float32)
+            gw = bn.weight.detach().to(device="cpu", dtype=torch.float32) if getattr(bn, "weight", None) is not None else torch.ones_like(rm)
+            gb = bn.bias.detach().to(device="cpu", dtype=torch.float32) if getattr(bn, "bias", None) is not None else torch.zeros_like(rm)
+            scale = gw / torch.sqrt(rv + eps)
+            w_2d = w_2d * scale[:, None]
+            base_b = b_1d if b_1d is not None else torch.zeros_like(rm)
+            b_1d = (base_b - rm) * scale + gb
+        return cls(
+            conv.in_channels, conv.out_channels, (kh, kw), conv.stride, conv.padding,
+            device=device, w_2d=w_2d, b_1d=b_1d, act=act, precision=precision,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._pool_epoch != self.fpga_device.pool_epoch:
+            raise FpgaInvalidHandleError(f"FpgaConv2d handle={self.handle_id} invalidated by reset_pool()")
+        bsz, _, h, w = x.shape
+        kh, kw = self.kernel_size
+        sh, sw = self.stride
+        ph, pw = self.padding
+        out_h = (h + 2 * ph - kh) // sh + 1
+        out_w = (w + 2 * pw - kw) // sw + 1
+        if kh == 1 and kw == 1 and sh == 1 and sw == 1 and ph == 0 and pw == 0:
+            x_2d = x.permute(0, 2, 3, 1).contiguous().reshape(-1, self.in_channels)
+        else:
+            cols = torch.nn.functional.unfold(x, kernel_size=(kh, kw), padding=(ph, pw), stride=(sh, sw))
+            x_2d = cols.transpose(1, 2).contiguous().reshape(-1, self.in_features)
+        self.fpga_calls += 1
+        y_2d = self.fpga_device.exec_linear(
+            handle_id=self.handle_id, x_2d=x_2d, pad_in=self.pad_in, out_f=self.out_channels,
+            act_mode=self.act_mode, apply_bias=self._has_bias, expected_epoch=self._pool_epoch,
+        )
+        return y_2d.to(device=x.device, dtype=x.dtype).reshape(bsz, out_h, out_w, self.out_channels).permute(0, 3, 1, 2).contiguous()

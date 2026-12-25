@@ -284,6 +284,10 @@ public:
         return (it == handle_reg_.end()) ? nullptr : &it->second;
     }
 
+    const uint8_t* weight_virt_ptr(uint32_t phy_addr) const {
+        return (ready_ && phy_addr >= w_pool_phy_) ? (w_pool_ + (phy_addr - w_pool_phy_)) : nullptr;
+    }
+
     void register_matrix(const Q8Tensor& sub, int n, int d) {
         if (!ready_ || (d % 8 != 0) || (n % 32 != 0)) return;
         const int n_groups = n / 32;

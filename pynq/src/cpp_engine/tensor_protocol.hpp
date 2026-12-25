@@ -18,6 +18,12 @@ constexpr uint32_t TCMD_LOAD_LAYERNORM = 9u;
 constexpr uint32_t TCMD_REGISTER_COMPACT_GRAPH = 10u;
 constexpr uint32_t TCMD_EXEC_COMPACT_GRAPH = 11u;
 constexpr uint32_t TCMD_QUERY_CAPS = 12u;
+constexpr uint32_t TCMD_UNIMER_LOAD = 13u;
+constexpr uint32_t TCMD_UNIMER_DECODE_B4 = 14u;
+
+// arg3 flags for TCMD_UNIMER_DECODE_B4
+constexpr uint32_t UFLAG_USE_FPGA  = 0x1u;
+constexpr uint32_t UFLAG_IN_FP16   = 0x2u;
 
 // v6 capability bits returned by TCMD_QUERY_CAPS
 constexpr uint32_t TCAP_W4_COMPACT   = 0x1u;
@@ -114,6 +120,15 @@ struct CompactOpDesc {
     uint32_t handle_id; // weight or layernorm handle
     uint32_t act_mode;  // ACT_LINEAR / RELU / GELU / SILU
     uint32_t flags;     // CFLAG_* bitmask
+};
+
+struct UnimerDecodeResp {
+    uint32_t status;
+    uint32_t pl_us;
+    uint32_t ps_us;
+    uint32_t total_us;
+    uint32_t steps;
+    uint32_t total_tokens;
 };
 
 } // namespace fpga_tensor

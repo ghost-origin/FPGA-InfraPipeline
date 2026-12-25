@@ -42,6 +42,11 @@ TCMD_LOAD_LAYERNORM = 9
 TCMD_REGISTER_COMPACT_GRAPH = 10
 TCMD_EXEC_COMPACT_GRAPH = 11
 TCMD_QUERY_CAPS = 12
+TCMD_UNIMER_LOAD = 13
+TCMD_UNIMER_DECODE_B4 = 14
+
+UFLAG_USE_FPGA = 0x1
+UFLAG_IN_FP16 = 0x2
 
 TCAP_W4_COMPACT = 0x1
 TCAP_NEON_FP16 = 0x2
@@ -122,6 +127,8 @@ _STATUS_RESP_FMT = "<IIII"
 _STATUS_RESP_SIZE = struct.calcsize(_STATUS_RESP_FMT)
 _EXEC_RESP_FMT = "<IIII"
 _EXEC_RESP_SIZE = struct.calcsize(_EXEC_RESP_FMT)
+_UNIMER_RESP_FMT = "<IIIIII"
+_UNIMER_RESP_SIZE = struct.calcsize(_UNIMER_RESP_FMT)
 _GRAPH_OP_FMT = "<IIII"
 
 
@@ -184,6 +191,10 @@ class DeviceTelemetry:
     total_graph_ops: int = 0
     total_batch_items: int = 0
     total_board_us: int = 0
+    total_pl_us: int = 0
+    total_ps_us: int = 0
+    total_unimer_batches: int = 0
+    total_unimer_steps: int = 0
     total_wall_ms: float = 0.0
     total_weight_bytes_read: int = 0
     total_eff_weight_bytes: int = 0
@@ -258,6 +269,8 @@ class FpgaDevice:
         self._next_handle = 1
         self._next_graph_id = 1
         self._hw_version: int = 0
+        self._inflight_start: float | None = None
+        self._live_board_high_ms: float = 0.0
         self._weight_meta: dict[int, tuple[int, int, int, int, int, str]] = {}
         self._graph_meta: dict[int, tuple[list[tuple[int, int, int, int]], int]] = {}
         self._next_compact_w = 1
@@ -384,6 +397,7 @@ class FpgaDevice:
 
     def reset_telemetry(self) -> None:
         with self._lock:
+            self._live_board_high_ms = 0.0
             self.telemetry = DeviceTelemetry(cma_used_mb=self.telemetry.cma_used_mb)
 
     def ping(self) -> PingInfo:
@@ -866,9 +880,10 @@ class FpgaDevice:
             .contiguous()
             .numpy()
         )
-        flags = (TFLAG_RX_FP16 if self.rx_fp16 else 0) | (TFLAG_TX_FP16 if tx_fp16 else 0)
-        t0 = time.perf_counter()
+        use_fp16 = self._use_rx_fp16(batch_size, out_f)
+        flags = (TFLAG_RX_FP16 if use_fp16 else 0) | (TFLAG_TX_FP16 if tx_fp16 else 0)
         with self._lock:
+            t0 = time.perf_counter()
             if expected_epoch is not None and expected_epoch != self._pool_epoch:
                 raise FpgaInvalidHandleError(f"Stale compact graph_id={graph_id}")
             if graph_id not in self._compact_graph_meta:
@@ -881,7 +896,7 @@ class FpgaDevice:
                     _EXEC_RESP_FMT, _recv_exact(sock, _EXEC_RESP_SIZE)
                 )
                 raise_for_status(status, f"FPGA exec_compact_graph gid={graph_id}")
-                out_t = _recv_output_tensor(sock, out_bytes, batch_size, out_f, out_f, self.rx_fp16)
+                out_t = _recv_output_tensor(sock, out_bytes, batch_size, out_f, out_f, use_fp16)
             except (OSError, ConnectionError) as exc:
                 self._drop_conn_locked()
                 raise FpgaConnectionError(f"exec_compact_graph failed: {exc}") from exc
@@ -900,6 +915,104 @@ class FpgaDevice:
             self.telemetry.total_bytes_tx += tx_bytes
             self.telemetry.total_bytes_rx += 16 + out_bytes
         return out_t
+
+    def unimer_load(self, model_dir: str, reset_pool: bool = False) -> tuple[float, int, int]:
+        """Load pre-packed closed-loop 8L UnimerMBartDecoder + lm_head into PYNQ-Z2 CMA."""
+        path_bytes = model_dir.encode("utf-8")
+        with self._lock:
+            sock = self._ensure_conn()
+            hdr = struct.pack(
+                _REQ_FMT, TENSOR_MAGIC, TCMD_UNIMER_LOAD, 1 if reset_pool else 0, len(path_bytes), 0, 0
+            )
+            try:
+                self._send_frame(sock, hdr, path_bytes)
+                status, cma_used_kb, weight_count, elapsed_us = struct.unpack(
+                    _STATUS_RESP_FMT, _recv_exact(sock, _STATUS_RESP_SIZE)
+                )
+            except (OSError, ConnectionError) as exc:
+                self._drop_conn_locked()
+                raise FpgaConnectionError(f"FPGA unimer_load failed: {exc}") from exc
+            raise_for_status(status, f"FPGA unimer_load failed dir={model_dir}")
+            if reset_pool:
+                self._pool_epoch += 1
+                self._weight_meta.clear()
+                self._graph_meta.clear()
+                self._compact_w_meta.clear()
+                self._compact_graph_meta.clear()
+            self.telemetry.cma_used_mb = cma_used_kb / 1024.0
+            return self.telemetry.cma_used_mb, weight_count, elapsed_us
+
+    def unimer_decode_b4(
+        self, enc_hs: torch.Tensor, max_steps: int = 256, use_fpga: bool = True, in_fp16: bool = True
+    ) -> tuple[list[list[int]], dict[str, int | float]]:
+        """Run closed-loop 8L UniMERNet decode on PYNQ-Z2 (HEAD + TAIL 2 transfers only)."""
+        if enc_hs.ndim != 3 or enc_hs.shape[2] != 768:
+            raise FpgaConfigError(f"Expected enc_hs [B, S, 768], got {tuple(enc_hs.shape)}")
+        bsz, src_len = int(enc_hs.shape[0]), int(enc_hs.shape[1])
+        if bsz < 1 or bsz > 4 or src_len < 1 or src_len > 128:
+            raise FpgaConfigError(f"Unsupported bsz={bsz} src_len={src_len}")
+        x_np = enc_hs.detach().to("cpu", torch.float16 if in_fp16 else torch.float32).contiguous().numpy()
+        flags = (UFLAG_USE_FPGA if use_fpga else 0) | (UFLAG_IN_FP16 if in_fp16 else 0)
+        with self._lock:
+            t0 = time.perf_counter()
+            self._inflight_start = t0
+            sock = self._ensure_conn()
+            hdr = struct.pack(_REQ_FMT, TENSOR_MAGIC, TCMD_UNIMER_DECODE_B4, bsz, src_len, int(max_steps), flags)
+            try:
+                tx_b = self._send_frame(sock, hdr, x_np)
+                st, pl_us, ps_us, tot_us, steps, n_tok = struct.unpack(
+                    _UNIMER_RESP_FMT, _recv_exact(sock, _UNIMER_RESP_SIZE)
+                )
+                raise_for_status(st, "FPGA unimer_decode_b4 failed")
+                pay_b = (bsz + n_tok) * 4
+                raw = _recv_exact(sock, pay_b)
+            except (OSError, ConnectionError) as exc:
+                self._drop_conn_locked()
+                raise FpgaConnectionError(f"FPGA unimer_decode_b4 failed: {exc}") from exc
+            finally:
+                self._inflight_start = None
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            lens = struct.unpack(f"<{bsz}I", raw[: bsz * 4])
+            toks = struct.unpack(f"<{n_tok}i", raw[bsz * 4 :]) if n_tok > 0 else ()
+            seqs: list[list[int]] = []
+            pos = 0
+            for ln in lens:
+                seqs.append(list(toks[pos : pos + ln]))
+                pos += ln
+            ckv_t = (bsz * src_len + 3) // 4
+            wb = ckv_t * 3_981_312 + steps * 76_377_600
+            eff_wb = (bsz * src_len) * 3_981_312 + steps * 76_377_600 * bsz
+            eff_qb = (bsz * src_len) * 7_962_624 + steps * 109_555_200 * bsz
+            t = self.telemetry
+            t.total_ops += ckv_t * 8 + steps * 49
+            t.total_graph_ops += 1
+            t.total_batch_items += bsz * steps
+            t.total_board_us += tot_us
+            t.total_pl_us += pl_us
+            t.total_ps_us += ps_us
+            t.total_unimer_batches += 1
+            t.total_unimer_steps += steps
+            t.total_wall_ms += wall_ms
+            t.total_weight_bytes_read += wb
+            t.total_eff_weight_bytes += eff_wb
+            t.total_q8_equiv_weight_bytes += eff_qb
+            t.total_bytes_tx += tx_b
+            t.total_bytes_rx += _UNIMER_RESP_SIZE + pay_b
+        return seqs, {
+            "pl_us": pl_us, "ps_us": ps_us, "total_us": tot_us, "steps": steps,
+            "total_tokens": n_tok, "wall_ms": wall_ms, "tx_bytes": tx_b, "rx_bytes": _UNIMER_RESP_SIZE + pay_b,
+        }
+
+    @property
+    def live_board_ms(self) -> float:
+        """Monotonic board busy ms including any currently in-flight closed-loop RPC."""
+        base = self.telemetry.total_board_us / 1000.0
+        st = self._inflight_start
+        cur = base + ((time.perf_counter() - st) * 1000.0 if st is not None else 0.0)
+        if cur < self._live_board_high_ms and base > 0.0:
+            return self._live_board_high_ms
+        self._live_board_high_ms = cur
+        return cur
 
     def cma_free_mb(self) -> float:
         info = self.ping()

@@ -54,8 +54,17 @@ class TelemetrySampler:
         self._last_fpga_probe = 0.0
         self._prev_b_ms = 0.0
         self._prev_b_ts = 0.0
-        self._inst_buf: collections.deque = collections.deque(maxlen=4)
+        self._was_active = False
+        self._inst_buf: collections.deque = collections.deque(maxlen=3)
         self._init_backends()
+
+    def reset_run_window(self) -> None:
+        """Clear waveform history & FPGA duty state when a new task begins."""
+        with self.lock:
+            self.history.clear()
+        self._prev_b_ms = 0.0
+        self._prev_b_ts = 0.0
+        self._inst_buf.clear()
 
     def _init_backends(self) -> None:
         try:
@@ -131,13 +140,20 @@ class TelemetrySampler:
                 snap["fpga_host"] = label
             fp_h = hud_now.get("fpga") or {}
             b_ms = float(fp_h.get("total_board_ms", 0.0) or 0.0)
-            el_s = float(hud_now.get("exec_s", 0.0) or hud_now.get("elapsed_s", 0.0) or 0.0)
-            g_ch = int(hud_now.get("gpu_done_chunks", 0) or 0)
-            b_ch = int(hud_now.get("board_done_chunks", 0) or 0)
-            hud_active = bool(hud_now.get("active")) and hud_now.get("phase") != "done" and (DEMO_RUNNER.is_running() or ext_fresh)
+            phase = str(hud_now.get("phase", "idle"))
+            el_s = float(hud_now.get("exec_s", 0.0) or 0.0)
+            hud_active = bool(hud_now.get("active")) and phase != "done" and (DEMO_RUNNER.is_running() or ext_fresh)
+            if hud_active and (not self._was_active or b_ms < self._prev_b_ms):
+                with self.lock:
+                    self.history.clear()
+                self._prev_b_ms = 0.0
+                self._prev_b_ts = 0.0
+                self._inst_buf.clear()
+            self._was_active = hud_active
+            is_running_exec = hud_active and phase == "running" and el_s > 0.2 and bool(fp_h.get("enabled"))
             fpga_duty = round(min(100.0, (b_ms / 1000.0) / el_s * 100.0), 1) if (el_s > 0.2 and fp_h.get("enabled")) else 0.0
-            fpga_live = fpga_duty if (hud_active and fp_h.get("enabled")) else 0.0
-            if hud_active and fp_h.get("enabled"):
+            fpga_live = fpga_duty if is_running_exec else 0.0
+            if is_running_exec:
                 if self._prev_b_ts > 0 and now > self._prev_b_ts and b_ms >= self._prev_b_ms:
                     inst = min(100.0, max(0.0, ((b_ms - self._prev_b_ms) / 1000.0) / (now - self._prev_b_ts) * 100.0))
                     self._inst_buf.append(inst)
@@ -207,6 +223,8 @@ class DemoRunner:
                 ("b3_fpga_native", "bench_mineru_native_tier1.json"),
                 ("b2_cpu_fixed", "bench_mineru_cpu_fixed.json"),
                 ("fpga_pure_demo", "bench_fpga_pure_demo.json"),
+                ("fpga_route_a", "bench_fpga_route_a.json"),
+                ("same_chip_pl_vs_arm", "bench_unimer_pl_vs_arm.json"),
             ):
                 fp = ROOT / "docs" / fn
                 if fp.exists():
@@ -259,10 +277,10 @@ class DemoRunner:
                 cmd = [
                     py, str(ROOT / "src" / "bench" / "fpga_pure_demo.py"),
                     "--pdf", str(pdf_p), "--chunk-pages", "2",
-                    "--rtdetr-precision", "w4", "--swin-ffn-blocks", "6",
+                    "--rtdetr-precision", "w4",
                 ]
                 if not use_lm_head:
-                    cmd.append("--no-lm-head")
+                    cmd.append("--legacy-rpc-decoder")
             elif mode in ("b1_serial", "b2_cpu_fixed", "b3_fpga_native", "b3_fpga_cpm", "b2_cpu_cpm"):
                 cmd = [py, str(ROOT / "src" / "bench" / "bench_three_baselines.py"),
                        "--docs", docs, "--single-mode", mode]
@@ -286,6 +304,7 @@ class DemoRunner:
             }
             HUD_PATH.write_text(json.dumps(init_hud, ensure_ascii=False), encoding="utf-8")
             self.logs.clear()
+            SAMPLER.reset_run_window()
             self.active_mode, self.active_docs, self.last_exit_code = mode, docs, None
             self._launching = True
             threading.Thread(target=self._launch_and_drain, args=(cmd, env, mode, docs, init_hud), daemon=True).start()

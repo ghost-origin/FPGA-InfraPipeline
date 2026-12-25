@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 
 from .client import FpgaDevice, validate_precision
-from .nn import CompactSubgraph, FpgaGRU, FpgaLinear, FusedFFN, FusedMLP
+from .nn import CompactSubgraph, FpgaConv2d, FpgaGRU, FpgaLinear, FusedFFN, FusedMLP
 from .quant import pad_dim, q8_row_words, w4_row_words
 
 
@@ -33,13 +33,11 @@ class OffloadReport:
 
 
 def _est_packed_bytes(in_f: int, out_f: int, has_bias: bool, precision: str = "q8") -> int:
+    del has_bias  # Bias resides in dedicated 2048 KB bias_pool_, not the weight CMA arena.
     pad_in = pad_dim(in_f, 32)
     pad_out = pad_dim(out_f, 8)
     _, s_words, w_words = w4_row_words(pad_in) if precision == "w4" else q8_row_words(pad_in)
-    total = pad_out * (s_words + w_words) * 8
-    if has_bias:
-        total += pad_out * 4
-    return total + 128  # alignment slack
+    return pad_out * (s_words + w_words) * 8 + 128  # 64B-aligned slack
 
 
 def _extract_act_name(act_mod) -> str:
@@ -541,3 +539,77 @@ def offload_ccpn_anchor(
         fallback_on_error=fallback_on_error,
         module_filter=lambda name, _m: name in _CCPN_ANCHOR_ALLOWLIST,
     )
+
+
+
+def offload_conv2d(
+    module: nn.Module,
+    device: FpgaDevice,
+    min_params: int = 65536,
+    max_cma_mb: float = 99.0,
+    precision: str = "w4",
+    module_filter: Callable[[str, nn.Module], bool] | None = None,
+) -> OffloadReport:
+    """Offload eligible dense Conv2d (+ folded BatchNorm & fused ReLU/SiLU/GELU) to PYNQ-Z2."""
+    precision = validate_precision(precision)
+    report = OffloadReport()
+    budget_bytes = int(max_cma_mb * 1024 * 1024)
+    used_bytes = int(device.ping().cma_used_mb * 1024 * 1024)
+
+    def _try_replace(parent: nn.Module, prefix: str, conv_attr: str, bn_attr: str | None, act_attr: str | None) -> bool:
+        nonlocal used_bytes
+        conv = getattr(parent, conv_attr, None)
+        if not isinstance(conv, nn.Conv2d) or conv.groups != 1 or conv.dilation != (1, 1):
+            return False
+        if module_filter is not None and not module_filter(prefix, parent):
+            return False
+        n_params = int(conv.weight.numel())
+        if n_params < min_params:
+            report.skipped_too_small += 1
+            return False
+        in_f = int(conv.in_channels * conv.kernel_size[0] * conv.kernel_size[1])
+        out_f = int(conv.out_channels)
+        if in_f > 5120:
+            report.skipped_too_wide += 1
+            return False
+        bn = getattr(parent, bn_attr, None) if bn_attr else None
+        has_bn = bn is not None and hasattr(bn, "running_mean") and hasattr(bn, "running_var")
+        est = _est_packed_bytes(in_f, out_f, (conv.bias is not None) or has_bn, precision)
+        if (used_bytes + est) > budget_bytes:
+            report.skipped_cma_budget += 1
+            return False
+        act_mod = getattr(parent, act_attr, None) if act_attr else None
+        act_name = _extract_act_name(act_mod) if act_mod is not None else "linear"
+        fuse_act = act_name if act_name in ("relu", "silu", "gelu") else None
+        fconv = FpgaConv2d.from_conv2d(conv, device=device, bn=bn if has_bn else None, act=fuse_act, precision=precision)
+        setattr(parent, conv_attr, fconv)
+        if has_bn and bn_attr:
+            setattr(parent, bn_attr, nn.Identity())
+        if fuse_act is not None and act_attr:
+            setattr(parent, act_attr, nn.Identity())
+        used_bytes += est
+        report.offloaded_linear += 1
+        report.params_offloaded += n_params
+        k_tag = f"{conv.kernel_size[0]}x{conv.kernel_size[1]}"
+        report.layer_names.append(f"{prefix}:FpgaConv2d({k_tag},{in_f}->{out_f},{fuse_act or 'linear'})")
+        return True
+
+    def _walk(mod: nn.Module, prefix: str) -> None:
+        if hasattr(mod, "convolution") and isinstance(getattr(mod, "convolution"), nn.Conv2d):
+            if _try_replace(mod, prefix, "convolution", "normalization", "activation"):
+                return
+        if hasattr(mod, "conv") and isinstance(getattr(mod, "conv"), nn.Conv2d):
+            if _try_replace(mod, prefix, "conv", "norm", "activation"):
+                return
+        for name, child in list(mod.named_children()):
+            full = f"{prefix}.{name}" if prefix else name
+            if isinstance(child, FpgaConv2d):
+                continue
+            if isinstance(child, nn.Conv2d):
+                _try_replace(mod, full, name, None, None)
+            else:
+                _walk(child, full)
+
+    _walk(module, "")
+    report.cma_used_mb = device.ping().cma_used_mb
+    return report
