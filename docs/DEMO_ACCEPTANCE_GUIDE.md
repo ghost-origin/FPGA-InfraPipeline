@@ -7,7 +7,7 @@
 ## 一、验收前 60 秒上电与准备清单
 
 1. **接通板卡电源与千兆网线**：确认 PYNQ-Z2 静态网口 IP `192.168.2.99` 可达，笔记本接通原装电源适配器以防电池供电触发显卡降频。
-2. **一键烧录第四版比特流并拉起主秀一 `decode_server` 服务**：在 PowerShell 执行以下命令，完成后确认日志出现 `ARMED!`、端口 `:5000` 监听且板载绿灯 `LD0` 以 `1 Hz` 稳定闪烁。
+2. **一键烧录第四版比特流并拉起主方法 `decode_server` 服务**：在 PowerShell 执行以下命令，完成后确认日志出现 `ARMED!`、端口 `:5000` 监听且板载绿灯 `LD0` 以 `1 Hz` 稳定闪烁。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -FlashBitstream -StartDecodeServer -VerifySync
@@ -19,10 +19,10 @@ powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/live_demo_dashboard.py" --port 8765
 ```
 
-## 二、主秀一与主秀二双层对比演示命令
+## 二、主方法与对照基线双层演示命令
 
-1. **主秀一：固定 `64` 分块双端队列工作窃取对比，面向单流 `B = 1` 公平口径在 `22.2 s` 内展示 `93.9%` 连续满载与 `-28.2%` 总耗时缩短**
-   1. 直接在看板点 `主秀① 纯 GPU 基线` 与 `主秀② GPU+FPGA 尾窃取`，或在终端分别执行：
+1. **主方法：固定 `64` 分块双端队列工作窃取，面向单流 `B = 1` 公平口径在 `22.2 s` 内展示 `93.9%` 连续满载与 `-28.2%` 总耗时缩短**
+   1. 直接在看板点击 `对照基线：纯 GPU 单流`、`消融基线：GPU+ARM 尾窃取` 与 `主方法：GPU+FPGA 尾窃取`，或在终端分别执行：
 
 ```powershell
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_dual_deque_workstealing.py" --chunks 64 --single-mode ws_gpu_only
@@ -31,14 +31,14 @@ powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow
 
    2. 实机锁版对拍指标：三臂均严格产出 `6144` Token，纯 GPU 耗时 `30.950 s`、GPU 加同板 ARM 窃取 `27.958 s`，开启第四版 PL 硬核连续窃取仅需 **`22.220 s`**，相对纯 GPU 净省 **`8.73 s` 即 `-28.2%` 提速 `1.393x`**、相对同板 ARM 提速 **`1.258x`**，FPGA 连续分担 `17 / 64` 块即 `26.6%` 任务量、有效占空比高达 **`93.9%`** 且 `LD1` 全程常亮。
 
-2. **主秀二：MinerU 多模态文档解析生态与低占空比旧版对照**
-   1. 切换板端至 `tensor_server` 端口 `5001`，部署脚本会自动发 `SIGTERM` 优雅清理 `16.48 MB` CMA 并校验 `CmaFree >= 120000 kB`：
+2. **旧版胶水卸载对照基线：MinerU 多模态文档解析生态与低占空比脉冲卸载**
+   1. 若在网页直接点击 `旧版胶水对照：MinerU FPGA 卸载`，看板会自动调用 `deploy_pynq1.ps1` 将板端从 `5000` 端口优雅切换至 `tensor_server` 端口 `5001` 并校验 `CmaFree >= 120000 kB`；如需手动在终端切换，可执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -StartTensorServer -VerifySync
 ```
 
-   2. 依次对比原始 MinerU 串行版与单卡 FPGA 脉冲卸载零气泡版，与主秀一形成“旧版 `0.6%` 显存保护型低占空比卸载 vs 新版 `93.9%` 连续满载工作窃取”的完整演进对照：
+   2. 依次对比 `对照基线：MinerU 串行` 与 `旧版胶水对照：MinerU FPGA 卸载`，与主方法形成“旧版 `0.6%` 显存保护型胶水卸载 vs 主方法 `93.9%` 连续满载工作窃取”的完整演进对照：
 
 ```powershell
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py" --docs all --single-mode b1_serial

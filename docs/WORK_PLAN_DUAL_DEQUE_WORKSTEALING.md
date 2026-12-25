@@ -48,7 +48,7 @@ flowchart LR
 2. 最小改动 `pynq/src/cpp_engine/decode_server.cpp` 与 `pynq/src/scripts/deploy_pynq1.ps1`：服务端忽略 `SIGPIPE`、保存 `g_listen_fd` 并用无 `SA_RESTART` 的 `sigaction` 在 `SIGTERM` 时关闭监听套接字确保执行 `cleanup()`；部署脚本新增与 `-StartTensorServer` 严格互斥的 `-StartDecodeServer`，停服强验零残留进程与 `CmaFree >= 120000 kB`，启动强验 `ARMED!` 与 `:5000`。
 3. 最小扩展 `src/bench/live_demo_dashboard.py`、`src/bench/live_demo_ui.html` 与 `src/bench/live_trace_recorder.py`：看板后端升级 `5000 / 5001` 双端口探测并支持 `ws_*` 启停与命名；前端新增双端对向合拢进度条；`live_trace_recorder.py` 向后兼容追加 `gpu_done_chunks`、`board_done_chunks`、`total_chunks` 三列并严格无覆盖 `<type>_<timestamp>.csv/.json` 落盘。
 4. 新增 MATLAB 绘图脚本 `scripts/matlab/plot_fig6_dual_deque_workstealing.m`：采用浅色 T3 HTML 看板统一配色与纤细线宽，读取 `docs/live_traces/` 与 `docs/bench_dual_deque_workstealing.json` 输出 `300 DPI` 报告图。
-5. 增量更新 `docs/DEMO_ACCEPTANCE_GUIDE.md` 与 `docs/EDA_FINAL_PROJECT_REPORT_DRAFT.md`：以双端工作窃取为主秀一、MinerU 多模态生态为主秀二构成完整验收闭环。
+5. 增量更新 `docs/DEMO_ACCEPTANCE_GUIDE.md` 与 `docs/EDA_FINAL_PROJECT_REPORT_DRAFT.md`：以双端工作窃取为主方法、MinerU 低占空比脉冲卸载为旧版胶水对照基线构成完整验收闭环。
 
 ## 五、分阶段实施里程碑与风险防线
 

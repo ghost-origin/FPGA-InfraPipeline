@@ -27,8 +27,8 @@
   .grid2{display:grid;grid-template-columns:1.25fr 1fr;gap:12px;margin-bottom:12px}
   .card{background:var(--card);border:1px solid var(--bd);border-radius:11px;padding:13px 15px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
   .card h3{margin:0 0 8px 0;font-size:13.5px;display:flex;justify-content:space-between;align-items:center}
-  .metric{font-size:22px;font-weight:800;font-family:Consolas,monospace;line-height:1.15}
-  .meta{font-size:11.5px;color:var(--sub);margin-top:4px;font-family:Consolas,monospace}
+  .metric{font-size:20px;font-weight:800;font-family:Consolas,"Microsoft YaHei",system-ui,sans-serif;line-height:1.2}
+  .meta{font-size:11.5px;color:var(--sub);margin-top:4px;font-family:Consolas,"Microsoft YaHei",system-ui,sans-serif}
   .pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
   .pill.ok{background:#CCFBF1;color:var(--teal-tx)} .pill.warn{background:#FEF3C7;color:#92400E}
   .pill.bad{background:#FFE4E6;color:var(--red)} .pill.idle{background:#F1F5F9;color:var(--sub)}
@@ -64,11 +64,12 @@
         <option value="core">快速规模：16 块 / 39 页</option>
         <option value="all" selected>标准规模：64 块 / 90 页</option>
       </select>
-      <button id="btnWsG" class="primary" onclick="startRun('ws_gpu_only')">主秀① 纯 GPU 基线</button>
-      <button id="btnWsF" class="fpga" onclick="startRun('ws_gpu_fpga')">主秀② GPU+FPGA 尾窃取</button>
-      <button id="btnB1" onclick="startRun('b1_serial')">MinerU 串行</button>
-      <button id="btnB3" onclick="startRun('b3_fpga_cpm')">MinerU FPGA</button>
-      <button id="btnV6" class="amber" onclick="startRun('bench_v6')">5秒硬件压测</button>
+      <button id="btnWsG" onclick="startRun('ws_gpu_only')">对照基线：纯 GPU 单流</button>
+      <button id="btnWsA" onclick="startRun('ws_gpu_arm')">消融基线：GPU+ARM 尾窃取</button>
+      <button id="btnWsF" class="fpga" onclick="startRun('ws_gpu_fpga')">主方法：GPU+FPGA 尾窃取</button>
+      <button id="btnB1" onclick="startRun('b1_serial')">对照基线：MinerU 串行</button>
+      <button id="btnB3" class="primary" onclick="startRun('b3_fpga_cpm')">旧版胶水对照：MinerU FPGA 卸载</button>
+      <button id="btnV6" class="amber" onclick="startRun('bench_v6')">5秒硬件算子压测</button>
       <button id="btnStop" class="stop" onclick="stopRun()" disabled>停止</button>
     </div>
   </div>
@@ -134,7 +135,14 @@
   </div>
 
   <div class="card" style="margin-bottom:12px">
-    <h3><span>同屏加速对比：原始串行 vs 单卡 PYNQ-Z2 FPGA 零气泡并行</span><span class="meta" id="cmpSource">默认展示 90 页锁版参考，本轮实跑完毕后自动覆盖为现场实测</span></h3>
+    <h3>
+      <span>同屏对比：主方法与对照基线</span>
+      <span style="display:inline-flex;align-items:center;gap:6px">
+        <button id="tabWs" style="padding:3px 9px;font-size:11.5px" class="fpga" onclick="setCmpView('ws')">主方法对比 (双端窃取)</button>
+        <button id="tabMu" style="padding:3px 9px;font-size:11.5px" onclick="setCmpView('mineru')">旧版胶水对比 (MinerU)</button>
+        <span class="meta" id="cmpSource" style="margin:0 0 0 6px">就绪</span>
+      </span>
+    </h3>
     <div class="cmp-grid" id="cmpGrid"></div>
   </div>
 
@@ -189,15 +197,25 @@ function drawWave(hist) {
   svg.innerHTML = s;
 }
 
+let cmpView = "auto";
+function setCmpView(v) {
+  cmpView = v;
+  $("tabWs").className = (v === "ws") ? "fpga" : "";
+  $("tabMu").className = (v === "mineru") ? "primary" : "";
+  poll();
+}
 function renderCompare(saved, refs, hud) {
-  const isWs = (hud && (hud.kind === "worksteal" || (hud.mode || "").startsWith("ws_"))) || saved.ws_gpu_fpga || saved.ws_gpu_only;
+  const autoWs = (hud && (hud.kind === "worksteal" || (hud.mode || "").startsWith("ws_"))) || saved.ws_gpu_fpga || saved.ws_gpu_only || Boolean(refs.worksteal);
+  const showWs = cmpView === "ws" ? true : (cmpView === "mineru" ? false : autoWs);
+  $("tabWs").className = showWs ? "fpga" : "";
+  $("tabMu").className = showWs ? "" : "primary";
   const wsRef = (refs.worksteal && refs.worksteal.arms) ? refs.worksteal.arms : {};
-  if (isWs && (saved.ws_gpu_only || wsRef.ws_gpu_only) && (saved.ws_gpu_fpga || wsRef.ws_gpu_fpga)) {
+  if (showWs && (saved.ws_gpu_only || wsRef.ws_gpu_only) && (saved.ws_gpu_fpga || wsRef.ws_gpu_fpga)) {
     const g = saved.ws_gpu_only || wsRef.ws_gpu_only, f = saved.ws_gpu_fpga || wsRef.ws_gpu_fpga, a = saved.ws_gpu_arm || wsRef.ws_gpu_arm;
     const tag = (k) => saved[k] ? '<span class="pill ok">现场实测</span>' : '<span class="pill idle">64块参考</span>';
     const sp = (g.wall_s / Math.max(f.wall_s, 0.01)).toFixed(3);
     const pct = ((g.wall_s - f.wall_s) / Math.max(g.wall_s, 0.01) * 100).toFixed(1);
-    $("cmpSource").textContent = "主秀一：单流 B=1 双端工作窃取 (GPU 头 || PYNQ-Z2 v4 尾)";
+    $("cmpSource").textContent = "单流 B=1 主方法 vs 对照基线";
     $("cmpGrid").innerHTML = `
       <div class="cmp-box"><div class="kv"><b>无 FPGA：纯 RTX 4060 单流</b>${tag("ws_gpu_only")}</div>
         <div class="kv"><span>总墙上耗时</span><b>${g.wall_s} s</b></div>
@@ -311,7 +329,7 @@ async function poll() {
     ).join("") : '<tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr>';
     $("logCnt").textContent = `${d.logs.length} 行`;
     if (d.logs.length) { const lb = $("logBox"); lb.textContent = d.logs.join("\n"); lb.scrollTop = lb.scrollHeight; }
-    for (const id of ["btnWsG","btnWsF","btnB1","btnB3","btnV6"]) $(id).disabled = d.running;
+    for (const id of ["btnWsG","btnWsA","btnWsF","btnB1","btnB3","btnV6"]) $(id).disabled = d.running;
     $("btnStop").disabled = !d.running;
     drawWave(d.history || []);
     renderCompare(d.saved_results || {}, d.ref_baselines || {}, h);

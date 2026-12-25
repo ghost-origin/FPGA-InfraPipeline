@@ -171,6 +171,7 @@ class DemoRunner:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
+        self._launching: bool = False
         self.active_mode: str = ""
         self.active_docs: str = "core"
         self.logs: collections.deque = collections.deque(maxlen=120)
@@ -199,11 +200,30 @@ class DemoRunner:
 
     def is_running(self) -> bool:
         with self.lock:
-            return self.proc is not None and self.proc.poll() is None
+            return self._launching or (self.proc is not None and self.proc.poll() is None)
+
+    def _ensure_board_port(self, mode: str) -> bool:
+        req = 5000 if mode in ("ws_gpu_fpga", "ws_gpu_arm") else (5001 if mode in ("b3_fpga_cpm", "bench_v6") else 0)
+        if req == 0 or SAMPLER._probe_fpga_tcp(req):
+            return True
+        flag = "-StartDecodeServer" if req == 5000 else "-StartTensorServer"
+        sw_cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File",
+                  str(ROOT / "pynq" / "src" / "scripts" / "deploy_pynq1.ps1"),
+                  "-SkipModels", "-SkipBuild", flag]
+        with self.lock:
+            self.logs.append(f"[SWITCH] 自动切换板端至端口 {req} ({flag})...")
+        p = subprocess.Popen(sw_cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        assert p.stdout is not None
+        for ln in p.stdout:
+            s = ln.rstrip()
+            if s:
+                with self.lock:
+                    self.logs.append(s)
+        return p.wait() == 0
 
     def start_job(self, mode: str, docs: str = "core") -> tuple[bool, str]:
         with self.lock:
-            if self.proc is not None and self.proc.poll() is None:
+            if self._launching or (self.proc is not None and self.proc.poll() is None):
                 return False, f"任务 {self.active_mode} 正在运行，请先停止"
             py = str(MINERU_PY) if MINERU_PY.exists() else sys.executable
             env = os.environ.copy()
@@ -236,17 +256,29 @@ class DemoRunner:
             }
             HUD_PATH.write_text(json.dumps(init_hud, ensure_ascii=False), encoding="utf-8")
             self.logs.clear()
-            self.logs.append(f"$ {' '.join(cmd)}")
             self.active_mode, self.active_docs, self.last_exit_code = mode, docs, None
-            self.proc = subprocess.Popen(
+            self._launching = True
+            threading.Thread(target=self._launch_and_drain, args=(cmd, env, mode, docs, init_hud), daemon=True).start()
+            return True, f"已启动 {mode} ({docs})"
+
+    def _launch_and_drain(self, cmd: list[str], env: dict, mode: str, docs: str, init_hud: dict) -> None:
+        if not self._ensure_board_port(mode):
+            with self.lock:
+                self._launching = False
+                self.logs.append("[ERROR] 板端端口自动切换失败，任务中止")
+            return
+        with self.lock:
+            self.logs.append(f"$ {' '.join(cmd)}")
+            proc = subprocess.Popen(
                 cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
             )
-            TRACE_RECORDER.start(mode, docs, external=False)
-            with SAMPLER.lock:
-                TRACE_RECORDER.append(dict(SAMPLER.latest), init_hud)
-            threading.Thread(target=self._drain_logs, args=(self.proc, mode, docs), daemon=True).start()
-            return True, f"已启动 {mode} ({docs})"
+            self.proc = proc
+            self._launching = False
+        TRACE_RECORDER.start(mode, docs, external=False)
+        with SAMPLER.lock:
+            TRACE_RECORDER.append(dict(SAMPLER.latest), init_hud)
+        self._drain_logs(proc, mode, docs)
 
     def _drain_logs(self, proc: subprocess.Popen, mode: str, docs: str) -> None:
         assert proc.stdout is not None
@@ -322,7 +354,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             hud = read_live_hud()
             with DEMO_RUNNER.lock:
                 logs, saved = list(DEMO_RUNNER.logs), dict(DEMO_RUNNER.saved_results)
-                running = DEMO_RUNNER.proc is not None and DEMO_RUNNER.proc.poll() is None
+                running = DEMO_RUNNER._launching or (DEMO_RUNNER.proc is not None and DEMO_RUNNER.proc.poll() is None)
                 active_mode, active_docs = (DEMO_RUNNER.active_mode if running else ""), DEMO_RUNNER.active_docs
                 refs = DEMO_RUNNER.ref_baselines
             self._send_json({
