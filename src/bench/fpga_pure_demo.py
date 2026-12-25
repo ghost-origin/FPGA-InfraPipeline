@@ -1,0 +1,441 @@
+"""Zero-GPU high-duty pure-FPGA MinerU Layout + Formula Acceptance Demo.
+
+Runs PP-DocLayoutV2 (RT-DETR 6L) + UniMERNet-small (Dec 8L + Swin L3 6L + optional lm_head Q8 ARGMAX)
+100% resident on PYNQ-Z2:5001 with S2 || S3 pipelining, ZERO GPU VLM, live annotated page streaming,
+annotated multi-page PDF export, and formula summary Markdown report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import queue
+import sys
+import threading
+import time
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+import numpy as np
+import pypdfium2 as pdfium
+import torch
+import torch.nn as nn
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from fpga_demo_render import annotate_layout_page, save_annotated_pdf, write_formula_summary_md  # noqa: E402
+from mineru.cli.common import read_fn  # noqa: E402
+from mineru.model.layout.pp_doclayoutv2 import PPDocLayoutV2LayoutModel  # noqa: E402
+from mineru.model.mfr.unimernet.Unimernet import UnimernetModel  # noqa: E402
+from mineru.utils.enum_class import ImageType, ModelPath  # noqa: E402
+from mineru.utils.models_download_utils import auto_download_and_get_model_root_path  # noqa: E402
+from mineru.utils.pdf_image_tools import load_images_from_pdf_doc  # noqa: E402
+from mineru.utils.pdfium_guard import close_pdfium_document, get_pdfium_document_page_count, open_pdfium_document  # noqa: E402
+from src.fpga_torch import FpgaDevice, FpgaLinear, FusedFFN, offload_module  # noqa: E402
+
+
+class _ZeroReadingOrder(nn.Module):
+    def forward(self, boxes: torch.Tensor, labels=None, mask=None, **_kw) -> torch.Tensor:
+        return boxes.new_zeros((int(boxes.shape[0]), int(boxes.shape[1]), int(boxes.shape[1])))
+
+
+class _FpgaArgmaxLmHead(nn.Module):
+    """Wraps UniMERNet 768->50000 lm_head with on-chip Q8_0 ACT_ARGMAX (4 B/row return)."""
+
+    def __init__(self, orig_lm: nn.Linear, device: FpgaDevice, precision: str = "q8") -> None:
+        super().__init__()
+        self.vocab_size = int(orig_lm.out_features)
+        self.in_features = int(orig_lm.in_features)
+        self.precision = precision
+        self.fpga_lin = FpgaLinear.from_linear(orig_lm, device=device, act="argmax", precision=precision)
+        self.calls = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        ids = self.fpga_lin(x_2d).to(dtype=torch.long)
+        logits = torch.zeros((x_2d.shape[0], self.vocab_size), dtype=x.dtype, device=x.device)
+        logits.scatter_(1, ids.unsqueeze(1), 100.0)
+        return logits.reshape(*orig_shape[:-1], self.vocab_size)
+
+
+def _load_and_offload_models(
+    fpga_dev: FpgaDevice,
+    rtdetr_precision: str = "w4",
+    swin_ffn_blocks: int = 6,
+    use_lm_head: bool = True,
+) -> tuple[PPDocLayoutV2LayoutModel, UnimernetModel, dict]:
+    layout_w = os.path.join(auto_download_and_get_model_root_path(ModelPath.pp_doclayout_v2), ModelPath.pp_doclayout_v2)
+    mfr_w = os.path.join(auto_download_and_get_model_root_path(ModelPath.unimernet_small), ModelPath.unimernet_small)
+    layout_model = PPDocLayoutV2LayoutModel(layout_w, device="cpu")
+    layout_model.model.reading_order = _ZeroReadingOrder()
+    layout_model.model.eval()
+    mfr_model = UnimernetModel(mfr_w, "cpu")
+    mfr_model.model.eval()
+
+    fpga_dev.reset_pool()
+    fpga_dev.reset_telemetry()
+    rt_rep = offload_module(
+        layout_model.model.model.decoder, fpga_dev, min_params=65536, fuse_ffn=True,
+        only_fused_ffn=True, max_cma_mb=98.0, precision=rtdetr_precision,
+        fpga_max_batch=None, keep_originals=False, fallback_device="cpu",
+    )
+    dec_rep = offload_module(
+        mfr_model.model.decoder.model.decoder, fpga_dev, min_params=65536, fuse_ffn=True,
+        only_fused_ffn=True, max_ffn_blocks=8, max_cma_mb=98.0, precision="w4",
+        fpga_max_batch=None, keep_originals=False, fallback_device="cpu",
+    )
+    sw_pairs, sw_lin, sw_params, sw_layers = 0, 0, 0, []
+    if swin_ffn_blocks > 0:
+        swin3 = mfr_model.model.encoder.encoder.layers[3]
+        start_b = max(0, 6 - int(swin_ffn_blocks))
+        sufs = tuple(f"blocks.{i}" for i in range(start_b, 6))
+        sw_rep = offload_module(
+            swin3, fpga_dev, min_params=65536, fuse_ffn=True, only_fused_ffn=True,
+            max_ffn_blocks=int(swin_ffn_blocks), max_cma_mb=98.0, precision="w4",
+            module_filter=lambda p, _m: p.endswith(sufs), fpga_max_batch=None,
+            keep_originals=False, fallback_device="cpu",
+        )
+        sw_pairs, sw_lin, sw_params, sw_layers = sw_rep.fused_ffn_pairs, sw_rep.offloaded_linear, sw_rep.params_offloaded, sw_rep.layer_names
+
+    lm_params, lm_enabled = 0, False
+    if use_lm_head:
+        orig_lm = mfr_model.model.decoder.lm_head
+        lm_params = int(orig_lm.weight.numel())
+        mfr_model.model.decoder.lm_head = _FpgaArgmaxLmHead(orig_lm, fpga_dev, precision="q8")
+        lm_enabled = True
+
+    cma_mb = round(fpga_dev.ping().cma_used_mb, 2)
+    offload_info = {
+        "enabled": True, "profile": "fpga_pure_demo", "gpu_vlm_used": False,
+        "rtdetr_fused_ffn": rt_rep.fused_ffn_pairs, "unimernet_fused_ffn": dec_rep.fused_ffn_pairs,
+        "swin_fused_ffn": sw_pairs, "lm_head_argmax_q8": lm_enabled,
+        "offloaded_linears": rt_rep.offloaded_linear + dec_rep.offloaded_linear + sw_lin + (1 if lm_enabled else 0),
+        "params_offloaded_m": round((rt_rep.params_offloaded + dec_rep.params_offloaded + sw_params + lm_params) / 1e6, 2),
+        "cma_used_mb": cma_mb,
+        "layers": rt_rep.layer_names + dec_rep.layer_names + sw_layers + (["decoder.lm_head:FpgaArgmax(768->50000,q8)"] if lm_enabled else []),
+    }
+    return layout_model, mfr_model, offload_info
+
+
+class _DemoHud:
+    """Atomic HUD JSON emitter with 0.5 s FPGA heartbeat and live page/formula streaming."""
+
+    def __init__(self, stem: str, total_pages: int, offload_info: dict, fpga_dev: FpgaDevice, t0: float) -> None:
+        raw = os.environ.get("MINERU_LIVE_HUD_JSON", "").strip()
+        self.path = pathlib.Path(raw) if raw else None
+        self.fpga_dev = fpga_dev
+        self._lock = threading.Lock()
+        self._t0, self._t_exec0 = t0, time.perf_counter()
+        self._stop = threading.Event()
+        self._hb: threading.Thread | None = None
+        self._state: dict = {
+            "active": True, "kind": "fpga_demo", "mode": "fpga_pure_demo", "phase": "running",
+            "total_pages": total_pages, "vlm_done_pages": 0, "done_pages": 0,
+            "current_doc": stem, "current_stage": f"PYNQ-Z2 零 GPU 高占空流水运行中 ({stem})",
+            "docs": [{"doc": stem, "pages": total_pages, "status": "running", "inline_formulas": 0, "display_formulas": 0}],
+            "chunks": [], "demo_pages": [], "fpga": dict(offload_info),
+            "annotated_pdf_rel": "", "summary_md_rel": "",
+            "elapsed_s": 0.0, "exec_s": 0.0, "updated_ts": time.time(),
+        }
+        self._flush_locked()
+        if self.path is not None:
+            self._hb = threading.Thread(target=self._beat, daemon=True, name="demo_fpga_hb")
+            self._hb.start()
+
+    def _sync_fpga_locked(self) -> None:
+        now = time.perf_counter()
+        self._state["elapsed_s"] = round(now - self._t0, 2)
+        self._state["exec_s"] = round(now - self._t_exec0, 2)
+        tel = self.fpga_dev.telemetry
+        self._state["fpga"].update({
+            "enabled": True, "hw_version": self.fpga_dev.hw_version,
+            "total_ops": tel.total_ops, "total_graph_ops": tel.total_graph_ops,
+            "total_board_ms": round(tel.total_board_us / 1000.0, 1),
+            "total_wall_ms": round(tel.total_wall_ms, 1),
+            "equiv_q8_bw": round(tel.equiv_q8_reuse_bw_gbps, 2),
+        })
+        self._state["updated_ts"] = time.time()
+
+    def _beat(self) -> None:
+        while not self._stop.wait(0.5):
+            with self._lock:
+                if not self._state.get("active"):
+                    break
+                self._sync_fpga_locked()
+                self._flush_locked()
+
+    def on_s2_chunk(self, pages_added: int, stage_msg: str) -> None:
+        with self._lock:
+            self._state["vlm_done_pages"] += pages_added
+            self._state["current_stage"] = stage_msg
+            self._sync_fpga_locked()
+            self._flush_locked()
+
+    def on_s3_chunk(self, chunk_rec: dict, new_pages_meta: list[dict]) -> None:
+        with self._lock:
+            self._state["done_pages"] += chunk_rec["pages"]
+            self._state["chunks"].append(chunk_rec)
+            self._state["demo_pages"].extend(new_pages_meta)
+            d0 = self._state["docs"][0]
+            d0["inline_formulas"] = sum(p["inline_formulas"] for p in self._state["demo_pages"])
+            d0["display_formulas"] = sum(p["display_formulas"] for p in self._state["demo_pages"])
+            self._state["current_stage"] = f"已完成第 {self._state['done_pages']}/{self._state['total_pages']} 页版面标注与公式识别"
+            self._sync_fpga_locked()
+            self._flush_locked()
+
+    def finish(self, report: dict) -> None:
+        self._stop.set()
+        if self._hb is not None:
+            self._hb.join(timeout=1.5)
+        with self._lock:
+            self._state["docs"][0]["status"] = "done"
+            self._state.update({
+                "active": False, "phase": "done", "current_stage": "纯 FPGA 零 GPU 高占空解析全部完成",
+                "elapsed_s": report["total_wall_s"], "exec_s": report["exec_s"],
+                "annotated_pdf_rel": report["annotated_pdf_rel"], "summary_md_rel": report["summary_md_rel"],
+                "fpga": report["fpga_stats"], "summary": report, "updated_ts": time.time(),
+            })
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._state, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+
+def _extract_formula_inputs(layout_pages: list[list[dict]]) -> list[list[dict]]:
+    out = []
+    for items in layout_pages:
+        pf = []
+        for it in items:
+            lbl, bb = it.get("label"), it.get("bbox")
+            if lbl in ("inline_formula", "display_formula") and bb and len(bb) == 4:
+                pf.append({"label": lbl, "bbox": list(bb), "score": float(it.get("score", 0.0)), "latex": ""})
+        out.append(pf)
+    return out
+
+
+def run_fpga_pure_demo(
+    pdf_path: pathlib.Path,
+    out_dir: pathlib.Path,
+    host: str = "192.168.2.99",
+    port: int = 5001,
+    chunk_pages: int = 4,
+    rtdetr_precision: str = "w4",
+    swin_ffn_blocks: int = 6,
+    use_lm_head: bool = True,
+    max_pages: int = 0,
+    cpu_threads: int = 6,
+) -> dict:
+    """Zero-GPU pure-FPGA S0 -> S2 || S3 high-duty layout + formula demo."""
+    t_total0 = time.perf_counter()
+    orig_thr = torch.get_num_threads()
+    torch.set_num_threads(max(1, int(cpu_threads)))
+    fpga_dev = FpgaDevice(host, port, rx_fp16=True)
+    fpga_dev.ping()
+    layout_model, mfr_model, offload_info = _load_and_offload_models(
+        fpga_dev, rtdetr_precision=rtdetr_precision,
+        swin_ffn_blocks=swin_ffn_blocks, use_lm_head=use_lm_head,
+    )
+    init_s = time.perf_counter() - t_total0
+    stem = pdf_path.stem
+    pdf_bytes = read_fn(str(pdf_path))
+    doc_tmp = open_pdfium_document(pdfium.PdfDocument, pdf_bytes)
+    try:
+        total_pages = get_pdfium_document_page_count(doc_tmp)
+    finally:
+        close_pdfium_document(doc_tmp)
+    if max_pages > 0:
+        total_pages = min(total_pages, max_pages)
+
+    chunks = [(s, min(total_pages - 1, s + chunk_pages - 1)) for s in range(0, total_pages, chunk_pages)]
+    doc_out = out_dir / stem
+    pages_dir = doc_out / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    hud = _DemoHud(stem, total_pages, offload_info, fpga_dev, t_total0)
+
+    q_s0: queue.Queue = queue.Queue(maxsize=4)
+    q_s2: queue.Queue = queue.Queue(maxsize=6)
+    errs: list[BaseException] = []
+    all_ann_imgs: list = []
+    all_pages_meta: list[dict] = []
+    chunk_records: list[dict] = []
+    t_exec0 = time.perf_counter()
+
+    def _s0_worker() -> None:
+        pdf_d = open_pdfium_document(pdfium.PdfDocument, pdf_bytes)
+        try:
+            for ci, (ws, we) in enumerate(chunks):
+                ts = time.perf_counter()
+                imgs = load_images_from_pdf_doc(pdf_d, start_page_id=ws, end_page_id=we, image_type=ImageType.PIL, pdf_bytes=pdf_bytes)
+                q_s0.put((ci, ws, we, imgs, (time.perf_counter() - ts) * 1000.0))
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            close_pdfium_document(pdf_d)
+            q_s0.put(None)
+
+    def _s2_worker() -> None:
+        try:
+            while True:
+                item = q_s0.get()
+                if item is None:
+                    break
+                ci, ws, we, imgs, s0_ms = item
+                pils = [d["img_pil"] for d in imgs]
+                np_imgs = [np.asarray(im).copy() for im in pils]
+                ts = time.perf_counter()
+                with torch.inference_mode():
+                    lay_res = layout_model.batch_predict(np_imgs, batch_size=min(4, len(np_imgs)))
+                s2_ms = (time.perf_counter() - ts) * 1000.0
+                hud.on_s2_chunk(len(pils), f"S2 FPGA 版面完成 第 {ws+1} 至 {we+1} 页 ({s2_ms/1000:.2f} s)")
+                q_s2.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms))
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            q_s2.put(None)
+
+    def _s3_worker() -> None:
+        try:
+            while True:
+                item = q_s2.get()
+                if item is None:
+                    break
+                ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms = item
+                mfd_inputs = _extract_formula_inputs(lay_res)
+                ts = time.perf_counter()
+                with torch.inference_mode():
+                    f_pages = mfr_model.batch_predict(mfd_inputs, np_imgs, batch_size=16, interline_enable=True)
+                s3_ms = (time.perf_counter() - ts) * 1000.0
+                new_meta = []
+                for off, (pil, lr, fr) in enumerate(zip(pils, lay_res, f_pages)):
+                    pno = ws + off + 1
+                    ann, meta = annotate_layout_page(pil, lr, fr, pno, total_pages)
+                    jpg_p = pages_dir / f"page_{pno:03d}.jpg"
+                    ann.save(str(jpg_p), "JPEG", quality=88)
+                    meta["img_rel"] = str(jpg_p.relative_to(ROOT)).replace("\\", "/")
+                    all_ann_imgs.append(ann)
+                    all_pages_meta.append(meta)
+                    new_meta.append(meta)
+                    print(f"[FPGA p{pno:02d}/{total_pages}] 区域={meta['layout_total']} 行内={meta['inline_formulas']} 行间={meta['display_formulas']}", flush=True)
+                    for fi in meta["formulas"][:4]:
+                        print(f"   [{fi['label_zh']} {fi['score']:.2f}] {fi['latex'][:96]}", flush=True)
+                    pil.close()
+                rec = {
+                    "doc": stem, "chunk_idx": ci, "pages": len(pils),
+                    "s0_s": round(s0_ms / 1000.0, 2), "s1_s": 0.0,
+                    "s2_s": round(s2_ms / 1000.0, 2), "s3_s": round(s3_ms / 1000.0, 2),
+                    "s4_s": 0.0, "s5_s": 0.0,
+                }
+                chunk_records.append(rec)
+                hud.on_s3_chunk(rec, new_meta)
+        except BaseException as exc:
+            errs.append(exc)
+
+    t0_th = threading.Thread(target=_s0_worker, daemon=True, name="demo_s0")
+    t2_th = threading.Thread(target=_s2_worker, daemon=True, name="demo_s2")
+    t3_th = threading.Thread(target=_s3_worker, daemon=True, name="demo_s3")
+    t0_th.start(); t2_th.start(); t3_th.start()
+    t0_th.join(); t2_th.join(); t3_th.join()
+    torch.set_num_threads(orig_thr)
+    if errs:
+        fpga_dev.close()
+        raise errs[0]
+
+    exec_s = time.perf_counter() - t_exec0
+    tel = fpga_dev.telemetry
+    b_ms, w_ms = tel.total_board_us / 1000.0, tel.total_wall_ms
+    ffn_calls = sum(
+        m.fpga_calls
+        for r in (layout_model.model, mfr_model.model.encoder, mfr_model.model.decoder)
+        for m in r.modules() if isinstance(m, FusedFFN)
+    )
+    lm_calls = int(getattr(mfr_model.model.decoder.lm_head, "calls", 0))
+    fpga_stats = {
+        **offload_info, "hw_version": fpga_dev.hw_version,
+        "ffn_fpga_calls": ffn_calls, "lm_head_calls": lm_calls,
+        "total_ops": tel.total_ops, "total_graph_ops": tel.total_graph_ops,
+        "total_batch_items": tel.total_batch_items,
+        "total_board_ms": round(b_ms, 2), "total_wall_ms": round(w_ms, 2),
+        "board_duty_pct": round(b_ms / max(exec_s * 1000.0, 1e-6) * 100.0, 1),
+        "wall_duty_pct": round(w_ms / max(exec_s * 1000.0, 1e-6) * 100.0, 1),
+        "board_wall_eff_pct": round(b_ms / max(w_ms, 1e-6) * 100.0, 1),
+        "eff_weight_bw_gbps": round(tel.eff_weight_bw_gbps, 3),
+        "equiv_q8_reuse_bw_gbps": round(tel.equiv_q8_reuse_bw_gbps, 3),
+        "total_tx_mb": round(tel.total_bytes_tx / (1024 ** 2), 3),
+        "total_rx_mb": round(tel.total_bytes_rx / (1024 ** 2), 3),
+    }
+    fpga_dev.close()
+
+    ann_pdf = save_annotated_pdf(all_ann_imgs, doc_out / f"{stem}_fpga_annotated.pdf")
+    total_wall_s = time.perf_counter() - t_total0
+    report = {
+        "mode": "fpga_pure_demo", "doc": stem, "pdf_path": str(pdf_path),
+        "total_pages": total_pages, "gpu_vlm_used": False, "peak_vram_mb": 0.0,
+        "init_s": round(init_s, 3), "exec_s": round(exec_s, 3), "total_wall_s": round(total_wall_s, 3),
+        "total_layout_boxes": sum(p["layout_total"] for p in all_pages_meta),
+        "inline_formulas": sum(p["inline_formulas"] for p in all_pages_meta),
+        "display_formulas": sum(p["display_formulas"] for p in all_pages_meta),
+        "annotated_pdf_rel": str(ann_pdf.relative_to(ROOT)).replace("\\", "/"),
+        "summary_md_rel": str((doc_out / f"{stem}_formulas_summary.md").relative_to(ROOT)).replace("\\", "/"),
+        "fpga_stats": fpga_stats, "chunks": chunk_records, "pages": all_pages_meta,
+    }
+    write_formula_summary_md(stem, all_pages_meta, report, doc_out / f"{stem}_formulas_summary.md")
+    hud.finish(report)
+    print(
+        f"\n[FPGA_PURE_DEMO] doc={stem} pages={total_pages} | GPU_VRAM=0.0MB | "
+        f"init={init_s:.2f}s exec={exec_s:.2f}s total={total_wall_s:.2f}s | "
+        f"boxes={report['total_layout_boxes']} formulas={report['inline_formulas']}+{report['display_formulas']}"
+    )
+    print(
+        f"  FPGA v{fpga_stats['hw_version']}: CMA={fpga_stats['cma_used_mb']}MB "
+        f"params={fpga_stats['params_offloaded_m']}M ops={fpga_stats['total_ops']} "
+        f"board={b_ms/1000:.2f}s wall={w_ms/1000:.2f}s | "
+        f"board_duty={fpga_stats['board_duty_pct']}% wall_duty={fpga_stats['wall_duty_pct']}% "
+        f"eff={fpga_stats['board_wall_eff_pct']}% equiv_Q8_BW={fpga_stats['equiv_q8_reuse_bw_gbps']}GB/s"
+    )
+    print(f"  ANNOTATED PDF -> {ann_pdf}")
+    return report
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pdf", default=str(ROOT / "samples" / "02_hamiltonian_nn_16p.pdf"))
+    ap.add_argument("--out-dir", default=str(ROOT / "output" / "fpga_pure_demo"))
+    ap.add_argument("--out-json", default=str(ROOT / "docs" / "bench_fpga_pure_demo.json"))
+    ap.add_argument("--host", default="192.168.2.99")
+    ap.add_argument("--port", type=int, default=5001)
+    ap.add_argument("--chunk-pages", type=int, default=4)
+    ap.add_argument("--rtdetr-precision", choices=["w4", "q8"], default="w4")
+    ap.add_argument("--swin-ffn-blocks", type=int, default=6)
+    ap.add_argument("--no-lm-head", action="store_true")
+    ap.add_argument("--max-pages", type=int, default=0)
+    ap.add_argument("--cpu-threads", type=int, default=6)
+    args = ap.parse_args()
+    os.environ.setdefault("MINERU_LIVE_HUD_JSON", str(ROOT / "tmp" / "live_demo_hud.json"))
+    rep = run_fpga_pure_demo(
+        pathlib.Path(args.pdf), pathlib.Path(args.out_dir),
+        host=args.host, port=args.port, chunk_pages=args.chunk_pages,
+        rtdetr_precision=args.rtdetr_precision, swin_ffn_blocks=args.swin_ffn_blocks,
+        use_lm_head=not args.no_lm_head, max_pages=args.max_pages, cpu_threads=args.cpu_threads,
+    )
+    out_j = pathlib.Path(args.out_json)
+    out_j.parent.mkdir(parents=True, exist_ok=True)
+    out_j.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

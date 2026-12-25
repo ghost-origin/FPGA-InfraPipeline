@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -116,7 +117,7 @@ class TelemetrySampler:
             now = time.time()
             hud_now = read_live_hud()
             ext_fresh = bool(hud_now.get("active")) and (abs(now - float(hud_now.get("updated_ts", 0) or 0)) < 15.0)
-            board_busy = (DEMO_RUNNER.is_running() and DEMO_RUNNER.active_mode in ("b3_fpga_native", "b3_fpga_cpm", "bench_v6")) or ext_fresh
+            board_busy = (DEMO_RUNNER.is_running() and DEMO_RUNNER.active_mode in ("fpga_pure_demo", "b3_fpga_native", "b3_fpga_cpm", "bench_v6")) or ext_fresh
             if board_busy:
                 snap["fpga_online"] = True
                 snap["fpga_host"] = f"{self.fpga_host}:5001 (tensor_server)"
@@ -188,7 +189,11 @@ class DemoRunner:
                 "b2_cpu_cpm": tb["baselines"]["b2_cpu_cpm"],
                 "b3_fpga_cpm": q8,
             }
-            for key, fn in (("b3_fpga_native", "bench_mineru_native_tier1.json"), ("b2_cpu_fixed", "bench_mineru_cpu_fixed.json")):
+            for key, fn in (
+                ("b3_fpga_native", "bench_mineru_native_tier1.json"),
+                ("b2_cpu_fixed", "bench_mineru_cpu_fixed.json"),
+                ("fpga_pure_demo", "bench_fpga_pure_demo.json"),
+            ):
                 fp = ROOT / "docs" / fn
                 if fp.exists():
                     self.ref_baselines[key] = json.loads(fp.read_text(encoding="utf-8"))
@@ -200,7 +205,7 @@ class DemoRunner:
             return self._launching or (self.proc is not None and self.proc.poll() is None)
 
     def _ensure_board_port(self, mode: str) -> bool:
-        req = 5001 if mode in ("b3_fpga_native", "b3_fpga_cpm", "bench_v6") else 0
+        req = 5001 if mode in ("fpga_pure_demo", "b3_fpga_native", "b3_fpga_cpm", "bench_v6") else 0
         if req == 0 or SAMPLER._probe_fpga_tcp(req):
             return True
         flag = "-StartTensorServer"
@@ -218,7 +223,7 @@ class DemoRunner:
                     self.logs.append(s)
         return p.wait() == 0
 
-    def start_job(self, mode: str, docs: str = "core") -> tuple[bool, str]:
+    def start_job(self, mode: str, docs: str = "core", pdf_name: str = "02_hamiltonian_nn_16p.pdf", use_lm_head: bool = True) -> tuple[bool, str]:
         with self.lock:
             if self._launching or (self.proc is not None and self.proc.poll() is None):
                 return False, f"任务 {self.active_mode} 正在运行，请先停止"
@@ -226,8 +231,24 @@ class DemoRunner:
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             env["MINERU_LIVE_HUD_JSON"] = str(HUD_PATH)
+            is_demo = mode == "fpga_pure_demo"
             if mode == "bench_v6":
                 cmd = [py, str(ROOT / "src" / "bench" / "bench_v6_features.py")]
+            elif is_demo:
+                raw_rel = str(pdf_name).replace("\\", "/").lstrip("/")
+                cand_a = (ROOT / "tmp" / "uploads" / pathlib.Path(raw_rel).name).resolve()
+                cand_b = (ROOT / "samples" / pathlib.Path(raw_rel).name).resolve()
+                pdf_p = cand_a if (raw_rel.startswith("tmp/uploads/") and cand_a.is_file()) else (cand_b if cand_b.is_file() else cand_a)
+                if not pdf_p.is_file():
+                    return False, f"未找到 PDF 文件: {pdf_name}"
+                docs = pdf_p.stem
+                cmd = [
+                    py, str(ROOT / "src" / "bench" / "fpga_pure_demo.py"),
+                    "--pdf", str(pdf_p), "--chunk-pages", "2",
+                    "--rtdetr-precision", "w4", "--swin-ffn-blocks", "6",
+                ]
+                if not use_lm_head:
+                    cmd.append("--no-lm-head")
             elif mode in ("b1_serial", "b2_cpu_fixed", "b3_fpga_native", "b3_fpga_cpm", "b2_cpu_cpm"):
                 cmd = [py, str(ROOT / "src" / "bench" / "bench_three_baselines.py"),
                        "--docs", docs, "--single-mode", mode]
@@ -240,12 +261,13 @@ class DemoRunner:
             else:
                 return False, f"未知模式: {mode}"
             HUD_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tot_n = 39 if docs == "core" else 90
+            tot_n = 16 if is_demo else (39 if docs == "core" else 90)
             init_hud = {
-                "active": True, "kind": "mineru", "mode": mode, "phase": "init",
+                "active": True, "kind": "fpga_demo" if is_demo else "mineru", "mode": mode, "phase": "init",
                 "docs_group": docs, "total_pages": tot_n, "vlm_done_pages": 0, "done_pages": 0,
-                "current_doc": "", "current_stage": f"正在启动 {mode} 子进程并加载模型",
-                "docs": [], "chunks": [], "fpga": {"enabled": mode in ("b3_fpga_native", "b3_fpga_cpm")},
+                "current_doc": docs if is_demo else "", "current_stage": f"正在启动 {mode} 并装载 FPGA 权重",
+                "docs": [], "chunks": [], "demo_pages": [],
+                "fpga": {"enabled": mode in ("fpga_pure_demo", "b3_fpga_native", "b3_fpga_cpm")},
                 "elapsed_s": 0.0, "exec_s": 0.0, "updated_ts": time.time(),
             }
             HUD_PATH.write_text(json.dumps(init_hud, ensure_ascii=False), encoding="utf-8")
@@ -349,6 +371,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(html)
             return
+        if self.path.startswith("/api/demo_file"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            rel = (qs.get("path") or [""])[0].strip()
+            allowed_roots = (
+                (ROOT / "output").resolve(),
+                (ROOT / "samples").resolve(),
+                (ROOT / "tmp" / "uploads").resolve(),
+            )
+            try:
+                target = (ROOT / rel).resolve()
+                ok_inside = target.is_file() and any(target.is_relative_to(r) for r in allowed_roots)
+            except Exception:
+                ok_inside = False
+            if not ok_inside:
+                self.send_error(404)
+                return
+            ext = target.suffix.lower()
+            ctype = {
+                ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                ".pdf": "application/pdf", ".md": "text/plain; charset=utf-8",
+            }.get(ext, "application/octet-stream")
+            data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.path.startswith("/api/status"):
             with SAMPLER.lock:
                 sys_snap, hist = dict(SAMPLER.latest), list(SAMPLER.history)
@@ -358,19 +409,47 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 running = DEMO_RUNNER._launching or (DEMO_RUNNER.proc is not None and DEMO_RUNNER.proc.poll() is None)
                 active_mode, active_docs = (DEMO_RUNNER.active_mode if running else ""), DEMO_RUNNER.active_docs
                 refs = DEMO_RUNNER.ref_baselines
+            pdfs = sorted(p.name for p in (ROOT / "samples").glob("*.pdf"))
             self._send_json({
                 "system": sys_snap, "history": hist, "hud": hud, "logs": logs,
                 "running": running, "active_mode": active_mode, "active_docs": active_docs,
                 "saved_results": saved, "ref_baselines": refs, "trace": TRACE_RECORDER.status_dict(),
+                "demo_pdfs": pdfs,
             })
             return
         self.send_error(404)
 
     def do_POST(self) -> None:
+        if self.path.startswith("/api/upload_pdf"):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 80 * 1024 * 1024:
+                self._send_json({"ok": False, "message": "PDF 文件体积需在 1 B 至 80 MB 之间"}, 400)
+                return
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            raw_name = urllib.parse.unquote((qs.get("name") or [self.headers.get("X-Filename", "upload.pdf")])[0])
+            safe_name = "".join(c if (c.isalnum() or c in "._- ") else "_" for c in pathlib.Path(raw_name).name).strip()
+            if not safe_name.lower().endswith(".pdf"):
+                safe_name = (safe_name or "upload") + ".pdf"
+            data = self.rfile.read(length)
+            if not data.startswith(b"%PDF"):
+                self._send_json({"ok": False, "message": "请拖入合法的 PDF 文档"}, 400)
+                return
+            up_dir = ROOT / "tmp" / "uploads"
+            up_dir.mkdir(parents=True, exist_ok=True)
+            dst = up_dir / safe_name
+            dst.write_bytes(data)
+            rel = f"tmp/uploads/{safe_name}"
+            self._send_json({"ok": True, "pdf_name": safe_name, "pdf_rel": rel, "pdf_url": f"/api/demo_file?path={urllib.parse.quote(rel)}"})
+            return
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
         if self.path == "/api/run":
-            ok, msg = DEMO_RUNNER.start_job(str(payload.get("mode", "")), str(payload.get("docs", "core")))
+            ok, msg = DEMO_RUNNER.start_job(
+                str(payload.get("mode", "")),
+                str(payload.get("docs", "core")),
+                pdf_name=str(payload.get("pdf", "02_hamiltonian_nn_16p.pdf")),
+                use_lm_head=bool(payload.get("use_lm_head", True)),
+            )
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
             return
         if self.path == "/api/stop":

@@ -21,7 +21,15 @@ powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow
 
 ## 二、纯原生 MinerU 主方法与对照基线演示命令
 
-1. **主方法：纯原生三模型同驻高占空 FPGA 流水 `b3_fpga_native`**
+1. **零 GPU 纯 FPGA 高占空硬件验收模式 `fpga_pure_demo`：拖入任意 PDF 左右分栏实时标注预览**
+   1. 打开看板 `http://127.0.0.1:8765`，直接将任意密集公式 PDF 拖入中部虚线拖拽区，或从下拉框选择样例 `02_hamiltonian_nn_16p.pdf`，左侧窗格立即渲染原文档本体 PDF 预览；点击绿色按钮 `纯 FPGA 高占空验收 (零GPU)` 或在终端执行下方命令。
+   2. 该模式完全不加载 GPU VLM，GPU 显存占用 `0.0 MB`，单板 `78.32 MB` CMA 同时常驻 `RT-DETR 6L`、`UniMERNet Dec 8L`、`Swin L3 6L` 以及 `lm_head Q8_0` 片上 `ACT_ARGMAX` 共 `107.61 M` 真实参数并开启 `S2 || S3` 流水。右侧窗格每完成 2 页实时点亮页码按钮、渲染彩色版面框标注图并滚动列出带编号的 LaTeX 公式识别结果，运行结束后一键打开完整标注 PDF 与公式摘要 MD。实测 `02_hamiltonian_nn_16p.pdf` 全部 16 页共检出 `329` 区域与 `95 + 7` 条公式，纯板端算力达 **`131.41 s`**、板端硬件占空比 **`70.3%`**、RPC 墙钟占空 **`75.4%`**、板墙计算效率高达 **`93.2%`**：
+
+```powershell
+& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/fpga_pure_demo.py" --pdf "G:/EDA exp/exp_final_optimize_workflow/samples/02_hamiltonian_nn_16p.pdf" --chunk-pages 2 --rtdetr-precision w4 --swin-ffn-blocks 6
+```
+
+2. **主方法：纯原生三模型同驻高占空 FPGA 流水 `b3_fpga_native`**
    1. 直接在看板顶部点击蓝色主按钮 `主方法：三模型 FPGA 流水`，或在终端执行下方命令。单板 `37.12 MB` CMA 同驻 `RT-DETR 6L`、`UniMERNet Dec 8L` 与 `Swin L3 6L` 共 `20` 个融合 FFN，90 页实测核心执行 **`158.17 s`** 较串行快 **`1.155x`**、峰值显存 **`7197.6 MB`** 较串行直省 **`982 MB`**、板端实算 **`65.34 s`** 硬件占空 **`41.3%`** 较旧版跃升 **`68.8x`**、板墙效率 **`85.2%`**、等效 Q8 带宽 **`10.91 GB/s`**：
 
 ```powershell

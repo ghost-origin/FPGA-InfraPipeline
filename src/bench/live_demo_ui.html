@@ -52,7 +52,24 @@
   table{width:100%;border-collapse:collapse;font-size:11.6px;margin-top:6px}
   th,td{padding:5px 6px;border-bottom:1px solid var(--bd);text-align:right;font-family:Consolas,monospace}
   th:first-child,td:first-child{text-align:left;font-family:"Microsoft YaHei",sans-serif}
-  @media(max-width:980px){.grid4,.grid2,.cmp-grid{grid-template-columns:1fr}}
+  .dropzone{border:1.8px dashed #94A3B8;border-radius:10px;padding:10px 14px;background:#F8FAFC;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;cursor:pointer;transition:.18s}
+  .dropzone.over{border-color:var(--teal);background:#F0FDFA}
+  .split-view{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}
+  .pdf-pane{border:1px solid var(--bd);border-radius:9px;background:#F1F5F9;overflow:hidden;display:flex;flex-direction:column}
+  .pane-hd{padding:7px 10px;background:#fff;border-bottom:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;font-weight:700}
+  .orig-frame{width:100%;height:560px;border:0;background:#fff}
+  .ann-wrap{padding:8px;background:#F8FAFC;text-align:center;max-height:380px;overflow-y:auto;border-bottom:1px solid var(--bd)}
+  .ann-wrap img{max-width:100%;border-radius:6px;border:1px solid var(--bd);box-shadow:0 2px 6px rgba(15,23,42,.08);cursor:zoom-in}
+  .pg-pills{display:flex;gap:4px;flex-wrap:wrap;padding:6px 10px;background:#fff;border-bottom:1px solid var(--bd);max-height:66px;overflow-y:auto}
+  .pg-btn{padding:2px 7px;font-size:11px;border-radius:6px;border:1px solid var(--bd);background:#F8FAFC;color:var(--sub);cursor:pointer}
+  .pg-btn.cur{background:var(--teal);border-color:var(--teal);color:#fff}
+  .chip-row{display:flex;gap:5px;flex-wrap:wrap;padding:7px 10px;border-bottom:1px solid var(--bd);background:#fff}
+  .chip{font-size:11px;padding:2px 7px;border-radius:999px;background:#EFF6FF;color:#1D4ED8;font-weight:600}
+  .f-list{padding:8px 10px;max-height:175px;overflow-y:auto;background:#fff}
+  .f-item{display:flex;align-items:flex-start;gap:6px;padding:4px 0;border-bottom:1px dashed #E2E8F0;font-size:11.5px}
+  .f-code{font-family:Consolas,monospace;word-break:break-all;color:#0F172A;flex:1}
+  .link-btn{font-size:11.5px;padding:3px 9px;border-radius:6px;text-decoration:none;font-weight:700;border:1px solid #99F6E4;background:#F0FDFA;color:var(--teal-tx)}
+  @media(max-width:980px){.grid4,.grid2,.cmp-grid,.split-view{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -67,10 +84,11 @@
         <option value="core">核心集 39 页 (2 篇文档)</option>
         <option value="all" selected>全量集 90 页 (4 篇文档)</option>
       </select>
+      <button id="btnDemo" class="fpga" onclick="startDemo()">纯 FPGA 高占空验收 (零GPU)</button>
+      <button id="btnB3" class="primary" onclick="startRun('b3_fpga_native')">主方法：三模型 FPGA 流水</button>
       <button id="btnB1" onclick="startRun('b1_serial')">对照基线：MinerU 串行</button>
       <button id="btnB2F" onclick="startRun('b2_cpu_fixed')">消融对照：无 FPGA 解耦</button>
       <button id="btnB3Old" onclick="startRun('b3_fpga_cpm')">旧版低占空对照 (0.6%)</button>
-      <button id="btnB3" class="primary" onclick="startRun('b3_fpga_native')">主方法：三模型 FPGA 流水</button>
       <button id="btnV6" class="amber" onclick="startRun('bench_v6')">5秒硬件压测</button>
       <button id="btnStop" class="stop" onclick="stopRun()" disabled>停止当前任务</button>
     </div>
@@ -135,6 +153,51 @@
 
   <div class="card" style="margin-bottom:12px">
     <h3>
+      <span>纯 FPGA 零 GPU 高占空验收工作台：左栏原文档本体预览 · 右栏实时彩色标注与公式识别</span>
+      <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <select id="demoPdfSel" onchange="onSamplePdfChange()" style="padding:4px 8px;font-size:11.5px">
+          <option value="samples/02_hamiltonian_nn_16p.pdf">02_hamiltonian_nn_16p.pdf</option>
+        </select>
+        <label style="font-size:11.5px;color:var(--sub);display:inline-flex;align-items:center;gap:4px">
+          <input type="checkbox" id="chkLmHead" checked /> 启用 lm_head Q8 片上 Argmax (78 MB CMA)
+        </label>
+        <a id="lnkAnnPdf" class="link-btn" href="#" target="_blank" style="display:none">打开完整标注 PDF</a>
+        <a id="lnkSumMd" class="link-btn" href="#" target="_blank" style="display:none">打开公式摘要 MD</a>
+      </span>
+    </h3>
+    <div id="dropZone" class="dropzone" onclick="$('pdfFileInput').click()">
+      <div>
+        <b id="dropTitle">拖拽任意 PDF 至此自动预览并准备纯 FPGA 硬件解析</b>
+        <span class="meta" id="dropSub" style="margin-left:8px">支持点击选取本地 PDF，完全不启动 GPU VLM，实时输出彩色版面框与公式识别标签</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px" onclick="event.stopPropagation()">
+        <input id="pdfFileInput" type="file" accept=".pdf,application/pdf" style="display:none" onchange="handleFileList(this.files)" />
+        <button type="button" class="fpga" style="padding:5px 11px;font-size:11.5px" onclick="startDemo()">开始纯 FPGA 解析此文档</button>
+      </div>
+    </div>
+    <div class="split-view">
+      <div class="pdf-pane">
+        <div class="pane-hd">
+          <span>原文档 PDF 本体预览</span>
+          <span class="meta" id="origPdfName" style="margin:0">02_hamiltonian_nn_16p.pdf</span>
+        </div>
+        <iframe id="origPdfFrame" class="orig-frame" src="/api/demo_file?path=samples/02_hamiltonian_nn_16p.pdf"></iframe>
+      </div>
+      <div class="pdf-pane">
+        <div class="pane-hd">
+          <span id="annPaneTitle">PYNQ-Z2 实时标注预览与公式识别</span>
+          <span class="pill ok" id="demoDutyBadge">等待演示</span>
+        </div>
+        <div class="pg-pills" id="pgPills"><span class="meta" style="margin:0">运行后按页实时点亮可切换查看</span></div>
+        <div class="ann-wrap" id="annWrap"><div class="meta" style="padding:40px 0">拖入或选择 PDF 后点击上方绿色按钮启动纯 FPGA 实时解析</div></div>
+        <div class="chip-row" id="layoutChips"><span class="meta" style="margin:0">等待版面检测标签...</span></div>
+        <div class="f-list" id="formulaList"><div class="meta">等待 UniMERNet FPGA 公式识别结果...</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <h3>
       <span>同屏对比：主方法与对照基线</span>
       <span class="meta" id="cmpSource" style="margin:0">90 页全量参考</span>
     </h3>
@@ -160,6 +223,53 @@
 
 <script>
 const $ = id => document.getElementById(id);
+let selectedPdfRel = "samples/02_hamiltonian_nn_16p.pdf";
+let userPickedPage = null;
+let lastDemoCount = -1;
+let sampleListLoaded = false;
+
+function setPreviewPdf(relPath, displayName) {
+  selectedPdfRel = relPath;
+  $("origPdfName").textContent = displayName || relPath.split("/").pop();
+  $("origPdfFrame").src = `/api/demo_file?path=${encodeURIComponent(relPath)}`;
+}
+function onSamplePdfChange() {
+  const val = $("demoPdfSel").value;
+  setPreviewPdf(val, val.split("/").pop());
+  $("dropTitle").textContent = `已选中样例文档：${val.split("/").pop()}`;
+}
+async function handleFileList(files) {
+  if (!files || !files.length) return;
+  const f = files[0];
+  $("dropTitle").textContent = `正在上传并载入：${f.name} ...`;
+  try {
+    const r = await fetch(`/api/upload_pdf?name=${encodeURIComponent(f.name)}`, {
+      method: "POST", headers: {"Content-Type": "application/pdf"}, body: f,
+    });
+    const d = await r.json();
+    if (!d.ok) { alert(d.message || "上传失败"); return; }
+    setPreviewPdf(d.pdf_rel, d.pdf_name);
+    $("dropTitle").textContent = `已拖入并预览本地 PDF：${d.pdf_name}`;
+    userPickedPage = null;
+  } catch (e) {
+    alert("上传失败: " + e);
+  }
+}
+const dz = $("dropZone");
+dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("over"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("over"); handleFileList(e.dataTransfer.files); });
+
+async function startDemo() {
+  userPickedPage = null;
+  const useLm = $("chkLmHead").checked;
+  const r = await fetch("/api/run", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({mode: "fpga_pure_demo", pdf: selectedPdfRel, use_lm_head: useLm}),
+  });
+  const d = await r.json();
+  if (!d.ok) alert(d.message);
+}
 async function startRun(mode) {
   const docs = $("docsSel").value;
   const r = await fetch("/api/run", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode, docs})});
@@ -190,6 +300,52 @@ function drawWave(hist) {
   };
   s += mkPath("cpu_pct", "#F47290") + mkPath("fpga_pct", "#F5B82E") + mkPath("gpu_util", "#14B8A6") + mkPath("vram_pct", "#3B82F6");
   svg.innerHTML = s;
+}
+
+function escHtml(s) {
+  return String(s || "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
+}
+function pickDemoPage(pno) { userPickedPage = pno; poll(); }
+function renderDemoViewer(hud, refs, isRunning) {
+  const liveDemo = (hud && (hud.kind === "fpga_demo" || hud.mode === "fpga_pure_demo")) ? hud : null;
+  const refDemo = (refs && refs.fpga_pure_demo) ? refs.fpga_pure_demo : null;
+  const pages = (liveDemo && liveDemo.demo_pages && liveDemo.demo_pages.length)
+    ? liveDemo.demo_pages : (refDemo && refDemo.pages ? refDemo.pages : []);
+  const annRel = (liveDemo && liveDemo.annotated_pdf_rel) || (refDemo && refDemo.annotated_pdf_rel) || "";
+  const sumRel = (liveDemo && liveDemo.summary_md_rel) || (refDemo && refDemo.summary_md_rel) || "";
+  $("lnkAnnPdf").style.display = annRel ? "inline-block" : "none";
+  if (annRel) $("lnkAnnPdf").href = `/api/demo_file?path=${encodeURIComponent(annRel)}`;
+  $("lnkSumMd").style.display = sumRel ? "inline-block" : "none";
+  if (sumRel) $("lnkSumMd").href = `/api/demo_file?path=${encodeURIComponent(sumRel)}`;
+  const fpSrc = (liveDemo && liveDemo.fpga) || (refDemo && refDemo.fpga_stats) || {};
+  const bDuty = fpSrc.board_duty_pct || (liveDemo && liveDemo.exec_s > 0.2 ? ((fpSrc.total_board_ms||0)/(liveDemo.exec_s*10)).toFixed(1) : 0);
+  $("demoDutyBadge").textContent = bDuty ? `零 GPU · FPGA 占空 ${bDuty}%` : "等待演示";
+  if (!pages.length) return;
+  if (isRunning && pages.length !== lastDemoCount) {
+    lastDemoCount = pages.length;
+    userPickedPage = pages[pages.length - 1].page_no;
+  }
+  const curNo = userPickedPage || pages[pages.length - 1].page_no;
+  const cur = pages.find(p => p.page_no === curNo) || pages[pages.length - 1];
+  $("annPaneTitle").textContent = `PYNQ-Z2 实时标注第 ${cur.page_no} 页 (已产出 ${pages.length} 页 · 零 GPU)`;
+  $("pgPills").innerHTML = pages.map(p =>
+    `<button type="button" class="pg-btn ${p.page_no===cur.page_no?'cur':''}" onclick="pickDemoPage(${p.page_no})">P${p.page_no}${p.inline_formulas+p.display_formulas>0?' ('+(p.inline_formulas+p.display_formulas)+'式)':''}</button>`
+  ).join("");
+  if (cur.img_rel) {
+    const u = `/api/demo_file?path=${encodeURIComponent(cur.img_rel)}`;
+    const prev = $("annWrap").querySelector("img");
+    if (!prev || prev.getAttribute("data-rel") !== cur.img_rel) {
+      $("annWrap").innerHTML = `<a href="${u}" target="_blank" title="点击新窗口查看大图"><img data-rel="${cur.img_rel}" src="${u}" /></a>`;
+    }
+  }
+  const lc = cur.layout_counts || {};
+  $("layoutChips").innerHTML = Object.entries(lc).sort((a,b)=>b[1]-a[1]).map(([k,v]) => `<span class="chip">${escHtml(k)} ${v}</span>`).join("") || '<span class="meta">本页无检出区域</span>';
+  const fs = cur.formulas || [];
+  $("formulaList").innerHTML = fs.length ? fs.map((f, i) => `
+    <div class="f-item">
+      <span class="pill ${f.label==='display_formula'?'warn':'ok'}">#${f.idx || (i+1)} ${escHtml(f.label_zh || f.label)} ${(f.score||0).toFixed(2)}</span>
+      <span class="f-code">${escHtml(f.latex || '(空)')}</span>
+    </div>`).join("") : '<div class="meta">本页未检出数学公式</div>';
 }
 
 function renderCompare(saved, refs) {
@@ -257,6 +413,9 @@ async function poll() {
     }
     $("fpgaMeta").textContent = `${s.fpga_host} · CMA ${fp.cma_used_mb || 0} MB · ${(fp.total_board_ms || 0).toFixed(0)} ms · ${ops} ops`;
 
+    const isDemoHud = h.kind === "fpga_demo" || h.mode === "fpga_pure_demo";
+    $("p1Lbl").textContent = isDemoHud ? "阶段 S2 版面检测 (PP-DocLayoutV2 + FPGA RT-DETR)" : "阶段 S1 GPU TurboMind VLM 进度";
+    $("p2Lbl").textContent = isDemoHud ? "阶段 S3 公式识别与实时标注 (UniMERNet + FPGA 8L/Swin/lm_head)" : "阶段 S2 至 S6 辅模型 + FPGA 完整转写落盘";
     const tot = h.total_pages || 0, vp = h.vlm_done_pages || 0, dp = h.done_pages || 0;
     const vP = tot ? (vp / tot * 100) : 0, dP = tot ? (dp / tot * 100) : 0;
     $("vlmProgTxt").textContent = `${vp} / ${tot} 页 (${vP.toFixed(0)}%)`;
@@ -280,9 +439,14 @@ async function poll() {
     ).join("") : '<tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr>';
     $("logCnt").textContent = `${d.logs.length} 行`;
     if (d.logs.length) { const lb = $("logBox"); lb.textContent = d.logs.join("\n"); lb.scrollTop = lb.scrollHeight; }
-    for (const id of ["btnB1","btnB2F","btnB3Old","btnB3","btnV6"]) $(id).disabled = d.running;
+    for (const id of ["btnDemo","btnB1","btnB2F","btnB3Old","btnB3","btnV6"]) if ($(id)) $(id).disabled = d.running;
     $("btnStop").disabled = !d.running;
+    if (!sampleListLoaded && d.demo_pdfs && d.demo_pdfs.length) {
+      sampleListLoaded = true;
+      $("demoPdfSel").innerHTML = d.demo_pdfs.map(fn => `<option value="samples/${fn}" ${fn==="02_hamiltonian_nn_16p.pdf"?"selected":""}>${fn}</option>`).join("");
+    }
     drawWave(d.history || []);
+    renderDemoViewer(h, d.ref_baselines || {}, d.running || Boolean(h.active));
     renderCompare(d.saved_results || {}, d.ref_baselines || {});
     const tr = d.trace || {};
     if (tr.recording) {
