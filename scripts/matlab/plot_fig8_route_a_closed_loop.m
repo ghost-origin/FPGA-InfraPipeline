@@ -56,8 +56,10 @@ for j = 1:4
     text(bh2(2).XEndPoints(j) + 0.01, newPct(j) + 3.2, sprintf('%.1f%%', newPct(j)), ...
         'HorizontalAlignment', 'center', 'FontSize', 8.2, 'FontWeight', 'bold', 'Color', [0.05 0.45 0.41]);
 end
-yline(90.0, ':', 'FPGA 90% 线', 'Color', cTeal, 'LineWidth', 1.0, 'FontSize', 7.6, 'LabelHorizontalAlignment', 'left');
-yline(10.0, ':', 'PC 10% 上限红线', 'Color', cRed, 'LineWidth', 1.0, 'FontSize', 7.6, 'LabelHorizontalAlignment', 'left', 'LabelVerticalAlignment', 'bottom');
+yline(90.0, ':', 'Color', cTeal, 'LineWidth', 1.1);
+yline(10.0, ':', 'Color', cRed, 'LineWidth', 1.1);
+text(3.55, 94.5, 'FPGA 90% 占空线', 'Color', [0.05 0.45 0.41], 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
+text(4.02, 16.5, 'PC 10% 红线', 'Color', cRed, 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
 ylim([0 112]); ylabel('占空与效率 (%)', 'FontSize', 10, 'FontWeight', 'bold');
 title('(b) 16 页实测：旧版逐层 RPC 对比路线甲闭环 (187.1s -> 149.7s)', 'FontSize', 10.6, 'FontWeight', 'bold');
 legend({'旧版逐层 RPC (187.05 s)', '路线甲均衡版 (149.71 s)'}, ...

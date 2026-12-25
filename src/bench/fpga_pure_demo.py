@@ -333,10 +333,10 @@ def run_fpga_pure_demo(
                     break
                 ci, ws, we, imgs, s0_ms = item
                 pils = [d["img_pil"] for d in imgs]
-                np_imgs = [np.asarray(im).copy() for im in pils]
+                np_imgs = [np.asarray(im) for im in pils]
                 ts = time.perf_counter()
                 with torch.inference_mode():
-                    lay_res = layout_model.batch_predict(np_imgs, batch_size=min(4, len(np_imgs)))
+                    lay_res = layout_model.batch_predict(pils, batch_size=min(4, len(pils)))
                 s2_ms = (time.perf_counter() - ts) * 1000.0
                 hud.on_s2_chunk(len(pils), f"S2 FPGA 版面完成 第 {ws+1} 至 {we+1} 页 ({s2_ms/1000:.2f} s)")
                 q_s2.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms))
