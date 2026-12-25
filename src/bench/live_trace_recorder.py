@@ -16,6 +16,7 @@ CSV_FIELDS = [
     "t_s", "vram_used_mb", "vram_total_mb", "vram_pct", "gpu_util", "gpu_temp_c",
     "gpu_power_w", "cpu_pct", "cpu_cores_eq", "ram_used_gb", "ram_pct",
     "vlm_done_pages", "done_pages", "total_pages", "fpga_ops", "fpga_board_ms", "phase",
+    "gpu_done_chunks", "board_done_chunks", "total_chunks",
 ]
 
 
@@ -68,6 +69,9 @@ class RunTraceRecorder:
                 "fpga_ops": int(fp.get("total_ops", 0) or 0),
                 "fpga_board_ms": round(float(fp.get("total_board_ms", 0.0) or 0.0), 1),
                 "phase": str(hud.get("phase", "")),
+                "gpu_done_chunks": int(hud.get("gpu_done_chunks", 0) or 0),
+                "board_done_chunks": int(hud.get("board_done_chunks", 0) or 0),
+                "total_chunks": int(hud.get("total_chunks", 0) or 0),
             })
 
     def finish_and_save(self, exit_code: int, hud: dict) -> tuple[str, str, int]:

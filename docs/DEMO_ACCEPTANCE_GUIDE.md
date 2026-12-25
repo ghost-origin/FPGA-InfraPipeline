@@ -7,35 +7,45 @@
 ## 一、验收前 60 秒上电与准备清单
 
 1. **接通板卡电源与千兆网线**：确认 PYNQ-Z2 静态网口 IP `192.168.2.99` 可达，笔记本接通原装电源适配器以防电池供电触发显卡降频。
-2. **一键烧录第四版比特流并拉起板端第六版服务**：在 PowerShell 执行以下命令，完成后确认 PYNQ-Z2 板载绿色指示灯 `LD0` 开始稳定的 `1 Hz` 闪烁，即代表自研 `q8_gemv_4hp.bit` 已成功配置至可编程逻辑端 PL 且 `100.000 MHz` 时钟树起振。
+2. **一键烧录第四版比特流并拉起主秀一 `decode_server` 服务**：在 PowerShell 执行以下命令，完成后确认日志出现 `ARMED!`、端口 `:5000` 监听且板载绿灯 `LD0` 以 `1 Hz` 稳定闪烁。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -FlashBitstream -StartTensorServer -VerifySync
+powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -FlashBitstream -StartDecodeServer -VerifySync
 ```
 
-3. **启动实时系统占用与转写进度监控看板**：新开一个 PowerShell 窗口运行以下命令，脚本会自动在浏览器打开 `http://127.0.0.1:8765`，以 `500 ms` 频率实时刷新 RTX 4060 显存红线、GPU 利用率、Host CPU 核数、主机 RAM、PYNQ-Z2 在线状态与近 `90` 秒波形曲线。
+3. **启动实时系统占用与双端进度监控看板**：新开一个 PowerShell 窗口运行以下命令，浏览器自动打开 `http://127.0.0.1:8765`，实时显示 `5000 / 5001` 双端口状态、四条硬件波形含琥珀色 `FPGA 占空%`、双端对向合拢进度条，并在运行结束自动退出时无覆盖保存 `<type>_<timestamp>.csv` 与 `.json` 至 `docs/live_traces/`。
 
 ```powershell
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/live_demo_dashboard.py" --port 8765
 ```
 
-## 二、两种等效触发方式与两条核心对比命令
+## 二、主秀一与主秀二双层对比演示命令
 
-看板支持两种方式无缝联动：方式一是直接在网页右上角选择演示规模后依次点击按钮一键启动；方式二是在另一个 PowerShell 窗口直接执行以下两条对比命令，[bench_three_baselines.py](file:///G:/EDA%20exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py) 已内置自动心跳写入，网页看板会实时捕获终端运行的每一块转写进度与 FPGA 算子计数。
+1. **主秀一：固定 `64` 分块双端队列工作窃取对比，面向单流 `B = 1` 公平口径在 `22.2 s` 内展示 `93.9%` 连续满载与 `-28.2%` 总耗时缩短**
+   1. 直接在看板点 `主秀① 纯 GPU 基线` 与 `主秀② GPU+FPGA 尾窃取`，或在终端分别执行：
 
-1. **命令一：原始 MinerU 串行版**
+```powershell
+& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_dual_deque_workstealing.py" --chunks 64 --single-mode ws_gpu_only
+& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_dual_deque_workstealing.py" --chunks 64 --single-mode ws_gpu_fpga
+```
+
+   2. 实机锁版对拍指标：三臂均严格产出 `6144` Token，纯 GPU 耗时 `30.950 s`、GPU 加同板 ARM 窃取 `27.958 s`，开启第四版 PL 硬核连续窃取仅需 **`22.220 s`**，相对纯 GPU 净省 **`8.73 s` 即 `-28.2%` 提速 `1.393x`**、相对同板 ARM 提速 **`1.258x`**，FPGA 连续分担 `17 / 64` 块即 `26.6%` 任务量、有效占空比高达 **`93.9%`** 且 `LD1` 全程常亮。
+
+2. **主秀二：MinerU 多模态文档解析生态与低占空比旧版对照**
+   1. 切换板端至 `tensor_server` 端口 `5001`，部署脚本会自动发 `SIGTERM` 优雅清理 `16.48 MB` CMA 并校验 `CmaFree >= 120000 kB`：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow/pynq/src/scripts/deploy_pynq1.ps1" -SkipModels -SkipBuild -StartTensorServer -VerifySync
+```
+
+   2. 依次对比原始 MinerU 串行版与单卡 FPGA 脉冲卸载零气泡版，与主秀一形成“旧版 `0.6%` 显存保护型低占空比卸载 vs 新版 `93.9%` 连续满载工作窃取”的完整演进对照：
 
 ```powershell
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py" --docs all --single-mode b1_serial
-```
-
-2. **命令二：单卡 PYNQ-Z2 FPGA v6 零气泡并行优化版**
-
-```powershell
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_three_baselines.py" --docs all --single-mode b3_fpga_cpm --max-ffn-blocks 2 --vlm-cache-ratio 0.20
 ```
 
-3. **现场时间紧张时的快速切换**：上述 `--docs all` 对应全部 `90` 页四篇文档，单次约 `2.8` 至 `3.2` 分钟；若验收节奏较快，只需在网页下拉框选 `core` 或将命令中的 `--docs all` 改为 `--docs core`，即可运行 `39` 页两篇核心文档，单次仅需约 `1` 分钟。
+   3. 若现场时间紧，将 `--docs all` 改为 `--docs core` 即切换为 `39` 页约 `1` 分钟演示。
 
 ## 三、现场向老师直观展示加速的四个核心看点
 

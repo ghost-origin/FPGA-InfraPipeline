@@ -4,12 +4,17 @@ param(
     [switch]$SkipBuild,
     [switch]$FlashBitstream,
     [switch]$StartTensorServer,
+    [switch]$StartDecodeServer,
     [int]$TensorPort = 5001,
+    [int]$DecodePort = 5000,
     [int]$CmaMb = 100,
     [switch]$VerifySync
 )
 
 $ErrorActionPreference = "Stop"
+if ($StartTensorServer -and $StartDecodeServer) {
+    throw "Cannot specify both -StartTensorServer and -StartDecodeServer (shared PL & CMA)."
+}
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 
 $CppFiles = @(
@@ -81,17 +86,30 @@ $scrSedTargets = ($ScriptFiles | ForEach-Object { "~/llm_infra/scripts/$_" }) -j
 ssh $BoardHost "sed -i 's/\r$//' $srcSedTargets $scrSedTargets && chmod +x ~/llm_infra/scripts/*.sh ~/llm_infra/scripts/*.py"
 if ($LASTEXITCODE -ne 0) { throw "Failed to normalize remote line endings" }
 
-if ($FlashBitstream -or (-not $SkipBuild) -or $StartTensorServer) {
-    Write-Host "[4/6] Gracefully stopping daemons and checking CMA free pages..."
+if ($FlashBitstream -or (-not $SkipBuild) -or $StartTensorServer -or $StartDecodeServer) {
+    Write-Host "[4/6] Gracefully stopping daemons and checking zero PIDs + CMA free pages..."
     $stopCmd = @'
 echo xilinx | sudo -S killall -15 decode_server tensor_server 2>/dev/null || true
-sleep 0.6
+for _ in 1 2 3 4 5 6 7 8; do
+    pgrep -x decode_server >/dev/null || pgrep -x tensor_server >/dev/null || break
+    sleep 0.25
+done
+if pgrep -x decode_server >/dev/null || pgrep -x tensor_server >/dev/null; then
+    echo "Fallback SIGKILL for legacy blocking daemon..."
+    echo xilinx | sudo -S killall -9 decode_server tensor_server 2>/dev/null || true
+    sleep 0.4
+fi
+pgrep -x decode_server >/dev/null && { echo "ERROR: decode_server still running"; exit 1; }
+pgrep -x tensor_server >/dev/null && { echo "ERROR: tensor_server still running"; exit 1; }
 cma_free=$(awk '/^CmaFree:/ {print $2}' /proc/meminfo)
 echo "CmaFree=${cma_free} kB"
 if [ "${cma_free:-0}" -lt 120000 ]; then
-    echo "CmaFree below 120000 kB, running Xlnk reset..."
+    echo xilinx | sudo -S bash -c 'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
     echo xilinx | sudo -S python3 -c 'from pynq import Xlnk; Xlnk().xlnk_reset()'
-    awk '/^CmaFree:/ {print "CmaFree_after_reset=" $2 " kB"}' /proc/meminfo
+    sleep 0.3
+    cma_free=$(awk '/^CmaFree:/ {print $2}' /proc/meminfo)
+    echo "CmaFree_after_reset=${cma_free} kB"
+    [ "${cma_free:-0}" -ge 115000 ] || { echo "ERROR: CmaFree still below 115000 kB"; exit 1; }
 fi
 '@
     $stopCmd | ssh $BoardHost "tr -d '\r' | bash -s"
@@ -113,10 +131,17 @@ if (-not $SkipBuild) {
 }
 
 if ($StartTensorServer) {
-    Write-Host "[5.5/6] Starting tensor_server on port $TensorPort with ${CmaMb} MB CMA..."
-    $startCmd = "echo xilinx | sudo -S bash -c 'OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb $CmaMb > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &'; sleep 1.2; cat /home/xilinx/llm_infra/tensor_server.log; ps -ef | grep '[t]ensor_server'; ss -tln | grep ':$TensorPort '"
+    Write-Host "[5.5/6] Starting tensor_server on port $TensorPort with ${CmaMb} MB CMA (auto-fallback 80 MB if fragmented)..."
+    $startCmd = "echo xilinx | sudo -S bash -c 'OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb $CmaMb > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &'; sleep 1.2; if ! ss -tln | grep -q ':$TensorPort '; then echo xilinx | sudo -S bash -c 'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb 80 > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &'; sleep 1.2; fi; cat /home/xilinx/llm_infra/tensor_server.log; ps -ef | grep '[t]ensor_server'; ss -tln | grep ':$TensorPort '"
     ssh $BoardHost $startCmd
     if ($LASTEXITCODE -ne 0) { throw "tensor_server failed to start or is not listening on port $TensorPort" }
+}
+
+if ($StartDecodeServer) {
+    Write-Host "[5.5/6] Starting decode_server (v4 FPGA ARMED) on port $DecodePort..."
+    $startDec = "echo xilinx | sudo -S bash -c 'OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/decode_server --fp32 /home/xilinx/llm_infra/models/tinystories15m/stories15M.bin --q8 /home/xilinx/llm_infra/models/tinystories15m/stories15M_q80.bin --port $DecodePort --fpga > /home/xilinx/llm_infra/decode_server.log 2>&1 < /dev/null &'; for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q 'LISTEN' /home/xilinx/llm_infra/decode_server.log 2>/dev/null && break; sleep 0.5; done; cat /home/xilinx/llm_infra/decode_server.log; grep -q 'ARMED!' /home/xilinx/llm_infra/decode_server.log && ss -tln | grep ':$DecodePort '"
+    ssh $BoardHost $startDec
+    if ($LASTEXITCODE -ne 0) { throw "decode_server failed to ARM FPGA or listen on port $DecodePort" }
 }
 
 Write-Host "[6/6] Verifying SHA256 parity between PC repo and ${BoardHost}:~/llm_infra/..."

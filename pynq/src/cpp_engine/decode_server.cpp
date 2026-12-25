@@ -20,8 +20,17 @@
 using namespace pynq_llm;
 using Clock = std::chrono::steady_clock;
 
-static volatile bool g_running = true;
-static void handle_sig(int) { g_running = false; }
+static volatile sig_atomic_t g_running = 1;
+static volatile int g_listen_fd = -1;
+static void handle_sig(int) {
+    g_running = 0;
+    int fd = g_listen_fd;
+    if (fd >= 0) {
+        g_listen_fd = -1;
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+    }
+}
 
 static bool recv_exact(int fd, void* buf, size_t n) {
     uint8_t* p = static_cast<uint8_t*>(buf);
@@ -352,8 +361,13 @@ int main(int argc, char** argv) {
     );
     std::fflush(stdout);
 
-    std::signal(SIGINT, handle_sig);
-    std::signal(SIGTERM, handle_sig);
+    std::signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa{};
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // No SA_RESTART so SIGTERM immediately unblocks accept()
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
 
     int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
@@ -366,21 +380,35 @@ int main(int argc, char** argv) {
 
     if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         std::perror("bind");
+        ::close(sfd);
         return 1;
     }
     if (::listen(sfd, 16) < 0) {
         std::perror("listen");
+        ::close(sfd);
         return 1;
     }
+    g_listen_fd = sfd;
     std::printf("[LISTEN] PYNQ-Z2 Decode Server listening on 0.0.0.0:%d\n", port);
     std::fflush(stdout);
 
     while (g_running) {
         int cfd = ::accept(sfd, nullptr, nullptr);
-        if (cfd < 0) continue;
+        if (cfd < 0) {
+            if (!g_running) break;
+            continue;
+        }
         handle_client(cfd, engine);
         ::close(cfd);
     }
-    ::close(sfd);
+    if (g_listen_fd >= 0) {
+        ::close(g_listen_fd);
+        g_listen_fd = -1;
+    }
+#ifdef USE_PYNQ_FPGA_CMA
+    FpgaGemvDriver::instance().cleanup();
+#endif
+    std::printf("[EXIT] decode_server cleaned up CMA cleanly.\n");
+    std::fflush(stdout);
     return 0;
 }
