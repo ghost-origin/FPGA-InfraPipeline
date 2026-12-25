@@ -52,6 +52,9 @@ class TelemetrySampler:
         self._handle = None
         self._psutil = None
         self._last_fpga_probe = 0.0
+        self._prev_b_ms = 0.0
+        self._prev_b_ts = 0.0
+        self._inst_buf: collections.deque = collections.deque(maxlen=4)
         self._init_backends()
 
     def _init_backends(self) -> None:
@@ -117,7 +120,7 @@ class TelemetrySampler:
             now = time.time()
             hud_now = read_live_hud()
             ext_fresh = bool(hud_now.get("active")) and (abs(now - float(hud_now.get("updated_ts", 0) or 0)) < 15.0)
-            board_busy = (DEMO_RUNNER.is_running() and DEMO_RUNNER.active_mode in ("fpga_pure_demo", "b3_fpga_native", "b3_fpga_cpm", "bench_v6")) or ext_fresh
+            board_busy = (DEMO_RUNNER.is_running() and DEMO_RUNNER.active_mode in ("fpga_pure_demo", "bench_v6")) or ext_fresh
             if board_busy:
                 snap["fpga_online"] = True
                 snap["fpga_host"] = f"{self.fpga_host}:5001 (tensor_server)"
@@ -134,17 +137,28 @@ class TelemetrySampler:
             hud_active = bool(hud_now.get("active")) and hud_now.get("phase") != "done" and (DEMO_RUNNER.is_running() or ext_fresh)
             fpga_duty = round(min(100.0, (b_ms / 1000.0) / el_s * 100.0), 1) if (el_s > 0.2 and fp_h.get("enabled")) else 0.0
             fpga_live = fpga_duty if (hud_active and fp_h.get("enabled")) else 0.0
-            fpga_share = round(b_ch / (g_ch + b_ch) * 100.0, 1) if (g_ch + b_ch > 0 and fp_h.get("enabled")) else 0.0
+            if hud_active and fp_h.get("enabled"):
+                if self._prev_b_ts > 0 and now > self._prev_b_ts and b_ms >= self._prev_b_ms:
+                    inst = min(100.0, max(0.0, ((b_ms - self._prev_b_ms) / 1000.0) / (now - self._prev_b_ts) * 100.0))
+                    self._inst_buf.append(inst)
+                self._prev_b_ms, self._prev_b_ts = b_ms, now
+                fpga_inst = round(sum(self._inst_buf) / len(self._inst_buf), 1) if self._inst_buf else fpga_live
+            else:
+                self._prev_b_ms, self._prev_b_ts = 0.0, 0.0
+                self._inst_buf.clear()
+                fpga_inst = 0.0
             snap["fpga_active"] = bool(hud_active and fp_h.get("enabled"))
             snap["fpga_live_pct"] = fpga_live
+            snap["fpga_inst_pct"] = fpga_inst
             snap["fpga_duty_pct"] = fpga_duty
-            snap["fpga_share_pct"] = fpga_share
+            snap["fpga_share_pct"] = 0.0
             pt = {
                 "t": round(now, 1),
                 "vram_pct": round(snap["vram_used_mb"] / max(snap["vram_total_mb"], 1.0) * 100.0, 1),
                 "gpu_util": snap["gpu_util"],
                 "cpu_pct": snap["cpu_pct"],
-                "fpga_pct": fpga_live,
+                "fpga_pct": fpga_inst,
+                "fpga_cum_pct": fpga_live,
             }
             with self.lock:
                 self.latest = snap
@@ -205,7 +219,7 @@ class DemoRunner:
             return self._launching or (self.proc is not None and self.proc.poll() is None)
 
     def _ensure_board_port(self, mode: str) -> bool:
-        req = 5001 if mode in ("fpga_pure_demo", "b3_fpga_native", "b3_fpga_cpm", "bench_v6") else 0
+        req = 5001 if mode in ("fpga_pure_demo", "bench_v6") else 0
         if req == 0 or SAMPLER._probe_fpga_tcp(req):
             return True
         flag = "-StartTensorServer"

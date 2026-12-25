@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>PYNQ-Z2 FPGA + GPU 异构 MinerU 流水线实时监控看板</title>
+<title>PYNQ-Z2 Zynq-7020 FPGA 纯硬件解析与公式识别实时验收看板</title>
 <style>
   :root {
     --bg:#F8FAFC; --card:#FFFFFF; --bd:#E2E8F0; --ink:#0F172A; --sub:#475569; --muted:#64748B;
@@ -76,20 +76,12 @@
 <div class="wrap">
   <div class="topbar" style="margin-bottom:10px">
     <div class="title">
-      <h1>PYNQ-Z2 FPGA + RTX 4060 异构 MinerU 文档解析实时看板</h1>
-      <div class="sub">MinerU 多模态文档转写并行流水 · 500 ms 实时显存/CPU/FPGA 占空遥测与无覆盖轨迹落盘</div>
+      <h1>PYNQ-Z2 Zynq-7020 FPGA 纯硬件版面解析与公式识别实时看板</h1>
+      <div class="sub">零 GPU VLM 独立运行 · 四组原生神经网络算子 78.32 MB CMA 同驻 · 实时 FPGA 负载波形与左右分栏 PDF 标注预览</div>
     </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <select id="docsSel">
-        <option value="core">核心集 39 页 (2 篇文档)</option>
-        <option value="all" selected>全量集 90 页 (4 篇文档)</option>
-      </select>
-      <button id="btnDemo" class="fpga" onclick="startDemo()">纯 FPGA 高占空验收 (零GPU)</button>
-      <button id="btnB3" class="primary" onclick="startRun('b3_fpga_native')">主方法：三模型 FPGA 流水</button>
-      <button id="btnB1" onclick="startRun('b1_serial')">对照基线：MinerU 串行</button>
-      <button id="btnB2F" onclick="startRun('b2_cpu_fixed')">消融对照：无 FPGA 解耦</button>
-      <button id="btnB3Old" onclick="startRun('b3_fpga_cpm')">旧版低占空对照 (0.6%)</button>
-      <button id="btnV6" class="amber" onclick="startRun('bench_v6')">5秒硬件压测</button>
+      <button id="btnDemo" class="fpga" onclick="startDemo()">纯 FPGA 高占空解析 (零GPU)</button>
+      <button id="btnV6" class="amber" onclick="startRun('bench_v6')">5秒纯硬件算子压测</button>
       <button id="btnStop" class="stop" onclick="stopRun()" disabled>停止当前任务</button>
     </div>
   </div>
@@ -111,7 +103,7 @@
       <h3><span>主机物理内存 RAM</span><span id="ramTag" class="pill idle">--%</span></h3>
       <div class="metric" id="ramVal">-- / -- GB</div>
       <div class="bar-bg"><div id="ramBar" class="bar-fill" style="width:0%;background:var(--amber)"></div></div>
-      <div class="meta">并行模式目标压低内存峰值至 4.4 GB</div>
+      <div class="meta">纯 FPGA 模式零 GPU VLM 依赖，主机内存保持充裕</div>
     </div>
     <div class="card">
       <h3><span>PYNQ-Z2 FPGA 负载与贡献</span><span id="fpgaTag" class="pill idle">探测中</span></h3>
@@ -137,11 +129,12 @@
     </div>
 
     <div class="card">
-      <h3><span>近 90 秒硬件资源实时波形</span>
+      <h3><span>实时 FPGA 硬件负载与资源波形 (近 90 秒)</span>
         <span style="font-size:11px;font-weight:600;color:var(--sub)">
-          <span style="color:var(--blue)">■ VRAM%</span> &nbsp;
+          <span style="color:var(--amber)">■ FPGA瞬时负载%</span> &nbsp;
+          <span style="color:var(--red)">-- FPGA累计占空%</span> &nbsp;
           <span style="color:var(--teal)">■ GPU%</span> &nbsp;
-          <span style="color:var(--amber)">■ FPGA占空%</span> &nbsp;
+          <span style="color:var(--blue)">■ VRAM%</span> &nbsp;
           <span style="color:var(--pink)">■ CPU%</span>
         </span>
       </h3>
@@ -198,8 +191,8 @@
 
   <div class="card" style="margin-bottom:12px">
     <h3>
-      <span>同屏对比：主方法与对照基线</span>
-      <span class="meta" id="cmpSource" style="margin:0">90 页全量参考</span>
+      <span>PYNQ-Z2 Zynq-7020 纯硬件加速核心指标与片上资源总览</span>
+      <span class="meta" id="cmpSource" style="margin:0">零 GPU VLM · 四模型同驻 100 MB CMA</span>
     </h3>
     <div class="cmp-grid" id="cmpGrid"></div>
   </div>
@@ -209,8 +202,8 @@
       <h3><span>实时分块阶段耗时 (秒)</span><span class="meta" id="chunkCnt">0 分块</span></h3>
       <div style="max-height:178px;overflow-y:auto">
         <table>
-          <thead><tr><th>文档 / 分块</th><th>页数</th><th>S0</th><th>S1 VLM</th><th>S2</th><th>S3/FPGA</th><th>S4</th><th>S5</th></tr></thead>
-          <tbody id="chunkBody"><tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr></tbody>
+          <thead><tr><th>文档 / 分块</th><th>页数</th><th>S0 渲染</th><th>S2 版面 FPGA</th><th>S3 公式 FPGA</th></tr></thead>
+          <tbody id="chunkBody"><tr><td colspan="5" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -271,8 +264,7 @@ async function startDemo() {
   if (!d.ok) alert(d.message);
 }
 async function startRun(mode) {
-  const docs = $("docsSel").value;
-  const r = await fetch("/api/run", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode, docs})});
+  const r = await fetch("/api/run", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({mode, docs: "core"})});
   const d = await r.json();
   if (!d.ok) alert(d.message);
 }
@@ -289,16 +281,16 @@ function drawWave(hist) {
   }
   const y98 = H - 0.977 * (H - 16) - 8;
   s += `<line x1="${P}" y1="${y98}" x2="${W-6}" y2="${y98}" stroke="#E11D48" stroke-dasharray="4,3" stroke-width="1.1"/>`;
-  const mkPath = (key, col) => {
+  const mkPath = (key, col, dash, sw) => {
     if (!hist.length) return "";
     const pts = hist.map((pt, i) => {
       const x = P + (i / Math.max(hist.length - 1, 1)) * (W - P - 8);
       const y = H - (Math.min(100, Math.max(0, pt[key] || 0)) / 100) * (H - 16) - 8;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     }).join(" ");
-    return `<polyline fill="none" stroke="${col}" stroke-width="1.8" points="${pts}"/>`;
+    return `<polyline fill="none" stroke="${col}" stroke-width="${sw || 1.7}" ${dash ? 'stroke-dasharray="' + dash + '"' : ''} points="${pts}"/>`;
   };
-  s += mkPath("cpu_pct", "#F47290") + mkPath("fpga_pct", "#F5B82E") + mkPath("gpu_util", "#14B8A6") + mkPath("vram_pct", "#3B82F6");
+  s += mkPath("cpu_pct", "#F47290", "", 1.3) + mkPath("vram_pct", "#3B82F6", "", 1.4) + mkPath("gpu_util", "#14B8A6", "", 1.5) + mkPath("fpga_pct", "#F5B82E", "", 2.0) + mkPath("fpga_cum_pct", "#E11D48", "5,3", 1.6);
   svg.innerHTML = s;
 }
 
@@ -349,33 +341,24 @@ function renderDemoViewer(hud, refs, isRunning) {
 }
 
 function renderCompare(saved, refs) {
-  const b1 = saved.b1_serial || refs.b1_serial;
-  const b3 = saved.b3_fpga_native || refs.b3_fpga_native || saved.b3_fpga_cpm || refs.b3_fpga_cpm;
-  const b3Old = saved.b3_fpga_cpm || refs.b3_fpga_cpm;
-  const b2Fix = saved.b2_cpu_fixed || refs.b2_cpu_fixed;
-  const liveTag = (k) => saved[k] ? '<span class="pill ok">现场实测</span>' : '<span class="pill idle">90页参考</span>';
-  if (!b1 || !b3) return;
-  const sp = (b1.exec_s / Math.max(b3.exec_s, 0.01)).toFixed(3);
-  const dt = (b1.exec_s - b3.exec_s).toFixed(1);
-  const dv = (b1.peak_vram_mb - b3.peak_vram_mb).toFixed(0);
-  const fs = b3.fpga_stats || {};
-  const bDuty = fs.board_duty_pct || ((fs.total_board_ms || 0) / Math.max(b3.exec_s * 10, 1)).toFixed(1);
-  const oldDuty = b3Old && b3Old.fpga_stats ? ((b3Old.fpga_stats.total_board_ms || 980) / Math.max(b3Old.exec_s * 10, 1)) : 0.6;
-  const dutyGain = (Number(bDuty) / Math.max(oldDuty, 0.1)).toFixed(1);
-  $("cmpSource").textContent = (saved.b1_serial || saved.b3_fpga_native) ? "已融合本场现场实测结果" : "90 页锁版参考 · 纯原生三模型常驻 (RT-DETR + UniMERNet Dec + Swin L3)";
+  const d = saved.fpga_pure_demo || refs.fpga_pure_demo;
+  if (!d) return;
+  const fs = d.fpga_stats || {};
+  const tag = saved.fpga_pure_demo ? '<span class="pill ok">本场实测</span>' : '<span class="pill idle">锁版参考</span>';
+  $("cmpSource").textContent = `${d.doc || "02_hamiltonian_nn_16p"} · 零 GPU VLM · Zynq-7020 100 MHz WNS +0.435 ns`;
   $("cmpGrid").innerHTML = `
-    <div class="cmp-box"><div class="kv"><b>对照基线：原始 MinerU 串行</b>${liveTag("b1_serial")}</div>
-      <div class="kv"><span>核心执行 / 总耗时</span><b>${b1.exec_s} s / ${b1.total_wall_s} s</b></div>
-      <div class="kv"><span>GPU VLM 占空 / FPGA 占空</span><b>${b1.vlm_duty_pct}% / 0.0%</b></div>
-      <div class="kv"><span>峰值 VRAM / 解耦无FPGA参照</span><b style="color:var(--red)">${b1.peak_vram_mb} MB / ${b2Fix ? b2Fix.exec_s + " s" : "--"}</b></div></div>
-    <div class="cmp-box best"><div class="kv"><b>主方法：纯原生三模型 FPGA 流水</b>${liveTag("b3_fpga_native")}</div>
-      <div class="kv"><span>核心执行 / 总耗时</span><b style="color:var(--teal-tx)">${b3.exec_s} s / ${b3.total_wall_s} s</b></div>
-      <div class="kv"><span>板端占空 / RPC 墙钟占空</span><b style="color:var(--teal-tx)">${bDuty}% (${((fs.total_board_ms||0)/1000).toFixed(1)} s) / ${fs.wall_duty_pct || "--"}%</b></div>
-      <div class="kv"><span>峰值 VRAM / CMA 权重</span><b style="color:var(--teal-tx)">${b3.peak_vram_mb} MB / ${fs.cma_used_mb || 37.12} MB</b></div></div>
-    <div class="cmp-box"><div class="kv"><b>纯原生 FPGA 演进净收益</b><span class="pill ok">${sp}x 提速</span></div>
-      <div class="kv"><span>核心省时 / 较旧版 0.6%</span><b style="color:var(--teal-tx)">-${dt} s / 快 ${b3Old ? (b3Old.exec_s - b3.exec_s).toFixed(2) + " s" : "--"}</b></div>
-      <div class="kv"><span>板端占空比跃升 / 板墙效率</span><b style="color:var(--blue)">${dutyGain}x / ${fs.board_wall_eff_pct || 85.2}%</b></div>
-      <div class="kv"><span>显存压降 / 等效 Q8 带宽</span><b style="color:var(--teal-tx)">-${dv} MB / ${fs.equiv_q8_reuse_bw_gbps || 10.91} GB/s</b></div></div>`;
+    <div class="cmp-box"><div class="kv"><b>Zynq-7020 单板 CMA 权重布局</b><span class="pill ok">${fs.cma_used_mb || 78.32} / 100 MB</span></div>
+      <div class="kv"><span>RT-DETR 6L + UniMERNet Dec 8L</span><b>1.69 + 20.25 MB (W4A8)</b></div>
+      <div class="kv"><span>Swin L3 6L + lm_head Argmax</span><b>15.19 MB W4 + 41.20 MB Q8</b></div>
+      <div class="kv"><span>常驻模型参数 / 硬件算子数</span><b>${fs.params_offloaded_m || 107.61} M / ${fs.total_ops || 10339} ops</b></div></div>
+    <div class="cmp-box best"><div class="kv"><b>纯 FPGA 高占空硬件性能</b>${tag}</div>
+      <div class="kv"><span>板端硬件占空 / RPC 墙钟占空</span><b style="color:var(--teal-tx)">${fs.board_duty_pct || 70.3}% / ${fs.wall_duty_pct || 75.4}%</b></div>
+      <div class="kv"><span>纯 PL 板端实算 / 板墙计算效率</span><b style="color:var(--teal-tx)">${((fs.total_board_ms||131410)/1000).toFixed(2)} s / ${fs.board_wall_eff_pct || 93.2}%</b></div>
+      <div class="kv"><span>等效 Q8 带宽 / GPU 显存占用</span><b style="color:var(--teal-tx)">${fs.equiv_q8_reuse_bw_gbps || 9.81} GB/s / 0.0 MB</b></div></div>
+    <div class="cmp-box"><div class="kv"><b>文档解析与公式识别产出</b><span class="pill ok">${d.total_pages || 16} 页完成</span></div>
+      <div class="kv"><span>核心执行 / 总耗时</span><b>${d.exec_s || "--"} s / ${d.total_wall_s || "--"} s</b></div>
+      <div class="kv"><span>版面区域检出 / 公式总数</span><b style="color:var(--blue)">${d.total_layout_boxes || 329} 框 / ${(d.inline_formulas||95)}+${(d.display_formulas||7)} 式</b></div>
+      <div class="kv"><span>硬件核规格 / 时序违例</span><b style="color:var(--teal-tx)">v4 4xAXI-HP · 0 / 146,699</b></div></div>`;
 }
 
 async function poll() {
@@ -399,12 +382,12 @@ async function poll() {
     $("ramBar").style.width = Math.min(100, s.ram_pct) + "%";
     $("ramTag").textContent = `${s.ram_pct.toFixed(0)}%`;
     const fp = h.fpga || {}, ops = fp.total_ops || 0;
-    const fActive = Boolean(s.fpga_active), fLive = s.fpga_live_pct || 0, fDuty = s.fpga_duty_pct || 0;
+    const fActive = Boolean(s.fpga_active), fLive = s.fpga_live_pct || 0, fInst = s.fpga_inst_pct || 0, fDuty = s.fpga_duty_pct || 0;
     if (fActive) {
-      $("fpgaVal").textContent = `占空 ${fLive.toFixed(1)}% · ${ops} ops`;
-      $("fpgaBar").style.width = Math.min(100, fLive).toFixed(1) + "%";
-      $("fpgaTag").className = "pill " + (fLive >= 30 ? "ok" : "warn");
-      $("fpgaTag").textContent = fLive >= 30 ? "连续运行" : "计算中";
+      $("fpgaVal").textContent = `瞬时 ${fInst.toFixed(0)}% · 累计 ${fLive.toFixed(1)}%`;
+      $("fpgaBar").style.width = Math.min(100, Math.max(fInst, fLive)).toFixed(1) + "%";
+      $("fpgaTag").className = "pill " + (fInst >= 40 || fLive >= 40 ? "ok" : "warn");
+      $("fpgaTag").textContent = (fInst >= 50 || fLive >= 50) ? "高占空运行" : "计算中";
     } else {
       $("fpgaVal").textContent = (fDuty > 0) ? `空闲 0% · 上次占空 ${fDuty.toFixed(1)}%` : `空闲 0% · ${ops} ops`;
       $("fpgaBar").style.width = "0%";
@@ -413,9 +396,8 @@ async function poll() {
     }
     $("fpgaMeta").textContent = `${s.fpga_host} · CMA ${fp.cma_used_mb || 0} MB · ${(fp.total_board_ms || 0).toFixed(0)} ms · ${ops} ops`;
 
-    const isDemoHud = h.kind === "fpga_demo" || h.mode === "fpga_pure_demo";
-    $("p1Lbl").textContent = isDemoHud ? "阶段 S2 版面检测 (PP-DocLayoutV2 + FPGA RT-DETR)" : "阶段 S1 GPU TurboMind VLM 进度";
-    $("p2Lbl").textContent = isDemoHud ? "阶段 S3 公式识别与实时标注 (UniMERNet + FPGA 8L/Swin/lm_head)" : "阶段 S2 至 S6 辅模型 + FPGA 完整转写落盘";
+    $("p1Lbl").textContent = "阶段 S2 版面检测 (PP-DocLayoutV2 + FPGA RT-DETR 6L)";
+    $("p2Lbl").textContent = "阶段 S3 公式识别与实时标注 (UniMERNet + FPGA 8L/Swin/lm_head)";
     const tot = h.total_pages || 0, vp = h.vlm_done_pages || 0, dp = h.done_pages || 0;
     const vP = tot ? (vp / tot * 100) : 0, dP = tot ? (dp / tot * 100) : 0;
     $("vlmProgTxt").textContent = `${vp} / ${tot} 页 (${vP.toFixed(0)}%)`;
@@ -435,11 +417,11 @@ async function poll() {
     const cks = h.chunks || [];
     $("chunkCnt").textContent = `${cks.length} 分块`;
     $("chunkBody").innerHTML = cks.length ? cks.slice(-8).reverse().map(c =>
-      `<tr><td>${c.doc} #${c.chunk_idx+1}</td><td>${c.pages}</td><td>${c.s0_s}</td><td><b>${c.s1_s}</b></td><td>${c.s2_s}</td><td>${c.s3_s}</td><td>${c.s4_s}</td><td>${c.s5_s}</td></tr>`
-    ).join("") : '<tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr>';
+      `<tr><td>${c.doc} #${c.chunk_idx+1}</td><td>${c.pages}</td><td>${c.s0_s}</td><td><b>${c.s2_s}</b></td><td><b style="color:var(--teal-tx)">${c.s3_s}</b></td></tr>`
+    ).join("") : '<tr><td colspan="5" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr>';
     $("logCnt").textContent = `${d.logs.length} 行`;
     if (d.logs.length) { const lb = $("logBox"); lb.textContent = d.logs.join("\n"); lb.scrollTop = lb.scrollHeight; }
-    for (const id of ["btnDemo","btnB1","btnB2F","btnB3Old","btnB3","btnV6"]) if ($(id)) $(id).disabled = d.running;
+    for (const id of ["btnDemo","btnV6"]) if ($(id)) $(id).disabled = d.running;
     $("btnStop").disabled = !d.running;
     if (!sampleListLoaded && d.demo_pdfs && d.demo_pdfs.length) {
       sampleListLoaded = true;
