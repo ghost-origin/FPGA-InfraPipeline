@@ -38,10 +38,27 @@ class OnboardUnimerRunner:
             out.append(latex_rm_whitespace(self.model.tokenizer.token2str(arr)[0]))
         return out
 
-    def encode_chunk_swin(
-        self, images_mfd_res: list, images: list, interline_enable: bool = True
-    ) -> tuple[list, list, list[int], torch.Tensor | None]:
-        """Extract crops, Graham LPT descending sort (display first), and run Swin on PC CPU."""
+    def _encode_crops(self, crops: list) -> torch.Tensor:
+        enc_parts: list[torch.Tensor] = []
+        ts = time.perf_counter()
+        with torch.inference_mode():
+            for b0 in range(0, len(crops), 8):
+                imgs = torch.stack([self.model.transform(c) for c in crops[b0 : b0 + 8]], dim=0)
+                if imgs.shape[1] == 1:
+                    imgs = imgs.repeat(1, 3, 1, 1)
+                enc_parts.append(self.model.encoder(pixel_values=imgs).last_hidden_state.to(torch.float16))
+        self.swin_cpu_s += time.perf_counter() - ts
+        return torch.cat(enc_parts, dim=0)
+
+    def iter_encode_chunk_swin(
+        self,
+        images_mfd_res: list,
+        images: list,
+        burst_size: int = 8,
+        should_burst=None,
+        interline_enable: bool = True,
+    ):
+        """Graham LPT descending sort; continuously emit burst_size slices while downstream queue is empty."""
         images_formula_list, backfill_list, image_info = [], [], []
         for mfd_res, image in zip(images_mfd_res, images):
             formula_list, crop_targets = self.mfr_model._build_formula_items(
@@ -54,21 +71,27 @@ class OnboardUnimerRunner:
                 backfill_list.append(formula_item)
             images_formula_list.append(formula_list)
         if not image_info:
-            return images_formula_list, backfill_list, [], None
+            yield images_formula_list, backfill_list, [], None, True
+            return
 
         image_info.sort(key=lambda x: (x[0], x[1]), reverse=True)
         sorted_idx = [x[2] for x in image_info]
         sorted_crops = [x[3] for x in image_info]
-        enc_parts: list[torch.Tensor] = []
-        ts = time.perf_counter()
-        with torch.inference_mode():
-            for b0 in range(0, len(sorted_crops), 8):
-                imgs = torch.stack([self.model.transform(c) for c in sorted_crops[b0 : b0 + 8]], dim=0)
-                if imgs.shape[1] == 1:
-                    imgs = imgs.repeat(1, 3, 1, 1)
-                enc_parts.append(self.model.encoder(pixel_values=imgs).last_hidden_state.to(torch.float16))
-        self.swin_cpu_s += time.perf_counter() - ts
-        return images_formula_list, backfill_list, sorted_idx, torch.cat(enc_parts, dim=0)
+        pos, total = 0, len(sorted_crops)
+        while pos < total:
+            rem = total - pos
+            need_burst = (burst_size > 0) and (rem > burst_size) and (should_burst is not None and should_burst())
+            take = burst_size if need_burst else rem
+            enc_sub = self._encode_crops(sorted_crops[pos : pos + take])
+            nxt = pos + take
+            yield images_formula_list, backfill_list, sorted_idx[pos:nxt], enc_sub, (nxt >= total)
+            pos = nxt
+
+    def encode_chunk_swin(
+        self, images_mfd_res: list, images: list, interline_enable: bool = True
+    ) -> tuple[list, list, list[int], torch.Tensor | None]:
+        flist, bf, sidx, enc, _ = next(self.iter_encode_chunk_swin(images_mfd_res, images, 0, None, interline_enable))
+        return flist, bf, sidx, enc
 
     def decode_chunk_fpga(
         self, images_formula_list: list, backfill_list: list, sorted_idx: list[int], enc_hs: torch.Tensor | None

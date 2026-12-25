@@ -1010,6 +1010,11 @@ class FpgaDevice:
         }
 
     @property
+    def is_busy(self) -> bool:
+        """True when another pipeline stage currently holds the FPGA board lock."""
+        return self._inflight_start is not None or self._lock.locked()
+
+    @property
     def live_board_ms(self) -> float:
         """Monotonic board busy ms including any currently in-flight closed-loop RPC."""
         base = self.telemetry.total_board_us / 1000.0

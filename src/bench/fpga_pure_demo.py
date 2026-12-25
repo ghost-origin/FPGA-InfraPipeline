@@ -88,7 +88,7 @@ def _load_and_offload_models(
     rt_rep = offload_module(
         layout_model.model.model.decoder, fpga_dev, min_params=65536, fuse_ffn=True,
         only_fused_ffn=True, max_cma_mb=98.0, precision=rtdetr_precision,
-        fpga_max_batch=None, keep_originals=False, fallback_device="cpu",
+        fpga_max_batch=None, keep_originals=onboard_decoder, fallback_device="cpu",
     )
     if onboard_decoder:
         s3_ops, s3_params, s3_layers = 0, 0, []
@@ -99,6 +99,9 @@ def _load_and_offload_models(
                 module_filter=lambda p, m: ("aggregation" in p) and getattr(m, "convolution", None) is not None and m.convolution.kernel_size == (1, 1),
             )
             s3_ops, s3_params, s3_layers = s3_rep.offloaded_linear, s3_rep.params_offloaded, s3_rep.layer_names
+        for m in layout_model.model.modules():
+            if isinstance(m, (FusedFFN, FpgaConv2d)):
+                m.yield_when_busy = True
         cma_mb, w_cnt, _load_us = fpga_dev.unimer_load(unimer_board_dir, reset_pool=False)
         dec_params = 100_597_760
         offload_info = {
@@ -355,29 +358,40 @@ def run_fpga_pure_demo(
                 ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms = item
                 mfd_inputs = _extract_formula_inputs(lay_res)
                 if onboard_runner is not None:
-                    enc_pack = onboard_runner.encode_chunk_swin(mfd_inputs, np_imgs, interline_enable=True)
-                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, enc_pack))
+                    for flist, bf, sidx, enc_hs, is_final in onboard_runner.iter_encode_chunk_swin(
+                        mfd_inputs, np_imgs, burst_size=8, should_burst=q_s3_enc.empty, interline_enable=True
+                    ):
+                        q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, (flist, bf, sidx, enc_hs), is_final))
                 else:
-                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, None))
+                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, None, True))
         except BaseException as exc:
             errs.append(exc)
         finally:
             q_s3_enc.put(None)
 
     def _s3_worker() -> None:
+        chunk_s3_ms = 0.0
+        first_ignite_logged = False
         try:
             while True:
                 item = q_s3_enc.get()
                 if item is None:
                     break
-                ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, enc_pack = item
+                ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, enc_pack, is_final = item
                 ts = time.perf_counter()
+                if not first_ignite_logged and enc_pack is not None and enc_pack[3] is not None:
+                    first_ignite_logged = True
+                    print(f"[FPGA_IGNITE] first {len(enc_pack[2])}-formula burst dispatched at t={ts - t_exec0:.2f}s", flush=True)
                 with torch.inference_mode():
                     if onboard_runner is not None and enc_pack is not None:
                         f_pages = onboard_runner.decode_chunk_fpga(*enc_pack)
                     else:
                         f_pages = mfr_model.batch_predict(mfd_inputs, np_imgs, batch_size=16, interline_enable=True)
-                s3_ms = (time.perf_counter() - ts) * 1000.0
+                chunk_s3_ms += (time.perf_counter() - ts) * 1000.0
+                if not is_final:
+                    continue
+                s3_ms = chunk_s3_ms
+                chunk_s3_ms = 0.0
                 new_meta = []
                 for off, (pil, lr, fr) in enumerate(zip(pils, lay_res, f_pages)):
                     pno = ws + off + 1

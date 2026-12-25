@@ -5,9 +5,9 @@
   "total_pages": 16,
   "gpu_vlm_used": false,
   "peak_vram_mb": 0.0,
-  "init_s": 2.076,
-  "exec_s": 98.166,
-  "total_wall_s": 100.57,
+  "init_s": 2.192,
+  "exec_s": 88.927,
+  "total_wall_s": 91.512,
   "total_layout_boxes": 329,
   "inline_formulas": 95,
   "display_formulas": 7,
@@ -39,43 +39,43 @@
       "UnimerDecoderEngine:8L_ClosedLoop(W4A8)+lm_head(Q8_ARGMAX,76.64MiB)"
     ],
     "hw_version": 6,
-    "ffn_fpga_calls": 24,
-    "conv2d_fpga_calls": 8,
-    "lm_head_calls": 852,
-    "unimer_batches": 4,
-    "unimer_steps": 852,
-    "swin_cpu_s": 21.37,
-    "total_ops": 67916,
-    "total_graph_ops": 28,
-    "total_batch_items": 51720,
-    "total_board_ms": 84452.81,
-    "total_pl_ms": 62647.64,
-    "total_ps_ms": 44197.96,
-    "total_overlap_ms": 22392.79,
-    "pl_share_pct": 58.6,
-    "pl_wall_duty_pct": 74.2,
-    "ps_wall_duty_pct": 52.3,
-    "overlap_pct": 26.5,
-    "total_wall_ms": 85843.61,
-    "pc_unhidden_s": 12.32,
-    "pc_unhidden_pct": 12.6,
-    "board_duty_pct": 86.0,
-    "wall_duty_pct": 87.4,
-    "board_wall_eff_pct": 98.4,
-    "eff_weight_bw_gbps": 1.041,
-    "equiv_q8_reuse_bw_gbps": 5.934,
-    "total_tx_mb": 73.429,
-    "total_rx_mb": 72.668
+    "ffn_fpga_calls": 6,
+    "conv2d_fpga_calls": 3,
+    "lm_head_calls": 880,
+    "unimer_batches": 5,
+    "unimer_steps": 880,
+    "swin_cpu_s": 31.15,
+    "total_ops": 69247,
+    "total_graph_ops": 11,
+    "total_batch_items": 17620,
+    "total_board_ms": 81417.11,
+    "total_pl_ms": 57616.69,
+    "total_ps_ms": 44209.45,
+    "total_overlap_ms": 20409.03,
+    "pl_share_pct": 56.6,
+    "pl_wall_duty_pct": 70.8,
+    "ps_wall_duty_pct": 54.3,
+    "overlap_pct": 25.1,
+    "total_wall_ms": 82129.75,
+    "pc_unhidden_s": 6.8,
+    "pc_unhidden_pct": 7.6,
+    "board_duty_pct": 91.6,
+    "wall_duty_pct": 92.4,
+    "board_wall_eff_pct": 99.1,
+    "eff_weight_bw_gbps": 1.03,
+    "equiv_q8_reuse_bw_gbps": 5.546,
+    "total_tx_mb": 41.403,
+    "total_rx_mb": 23.059
   },
   "chunks": [
     {
       "doc": "02_hamiltonian_nn_16p",
       "chunk_idx": 0,
       "pages": 4,
-      "s0_s": 0.14,
+      "s0_s": 0.17,
       "s1_s": 0.0,
-      "s2_s": 4.36,
-      "s3_s": 32.91,
+      "s2_s": 5.66,
+      "s3_s": 34.67,
       "s4_s": 0.0,
       "s5_s": 0.0
     },
@@ -83,10 +83,10 @@
       "doc": "02_hamiltonian_nn_16p",
       "chunk_idx": 1,
       "pages": 4,
-      "s0_s": 0.17,
+      "s0_s": 0.2,
       "s1_s": 0.0,
-      "s2_s": 5.95,
-      "s3_s": 36.26,
+      "s2_s": 5.64,
+      "s3_s": 35.85,
       "s4_s": 0.0,
       "s5_s": 0.0
     },
@@ -94,10 +94,10 @@
       "doc": "02_hamiltonian_nn_16p",
       "chunk_idx": 2,
       "pages": 4,
-      "s0_s": 0.11,
+      "s0_s": 0.1,
       "s1_s": 0.0,
-      "s2_s": 72.79,
-      "s3_s": 5.0,
+      "s2_s": 4.64,
+      "s3_s": 5.02,
       "s4_s": 0.0,
       "s5_s": 0.0
     },
@@ -105,9 +105,9 @@
       "doc": "02_hamiltonian_nn_16p",
       "chunk_idx": 3,
       "pages": 4,
-      "s0_s": 0.19,
+      "s0_s": 0.25,
       "s1_s": 0.0,
-      "s2_s": 9.41,
+      "s2_s": 4.55,
       "s3_s": 3.73,
       "s4_s": 0.0,
       "s5_s": 0.0
@@ -632,7 +632,7 @@
           "idx": 1,
           "label": "display_formula",
           "label_zh": "行间公式",
-          "score": 0.967,
+          "score": 0.968,
           "bbox": [
             569,
             943,
@@ -645,7 +645,7 @@
           "idx": 2,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.916,
+          "score": 0.917,
           "bbox": [
             1151,
             1374,
@@ -658,7 +658,7 @@
           "idx": 3,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.915,
+          "score": 0.917,
           "bbox": [
             1013,
             1128,
@@ -671,7 +671,7 @@
           "idx": 4,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.891,
+          "score": 0.89,
           "bbox": [
             452,
             1462,
@@ -684,7 +684,7 @@
           "idx": 5,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.722,
+          "score": 0.73,
           "bbox": [
             808,
             896,
@@ -697,7 +697,7 @@
           "idx": 6,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.692,
+          "score": 0.69,
           "bbox": [
             647,
             866,
@@ -710,7 +710,7 @@
           "idx": 7,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.509,
+          "score": 0.526,
           "bbox": [
             883,
             1070,
@@ -723,9 +723,9 @@
           "idx": 8,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.594,
+          "score": 0.597,
           "bbox": [
-            1177,
+            1176,
             1862,
             1261,
             1891
@@ -736,7 +736,7 @@
           "idx": 9,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.616,
+          "score": 0.623,
           "bbox": [
             1272,
             1100,
@@ -767,7 +767,7 @@
           "idx": 1,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.809,
+          "score": 0.805,
           "bbox": [
             528,
             1920,
@@ -780,7 +780,7 @@
           "idx": 2,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.63,
+          "score": 0.607,
           "bbox": [
             708,
             1405,
@@ -793,7 +793,7 @@
           "idx": 3,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.722,
+          "score": 0.686,
           "bbox": [
             1312,
             1783,
@@ -827,7 +827,7 @@
           "idx": 1,
           "label": "display_formula",
           "label_zh": "行间公式",
-          "score": 0.946,
+          "score": 0.947,
           "bbox": [
             676,
             241,
@@ -840,7 +840,7 @@
           "idx": 2,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.896,
+          "score": 0.893,
           "bbox": [
             714,
             1903,
@@ -853,7 +853,7 @@
           "idx": 3,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.9,
+          "score": 0.895,
           "bbox": [
             1099,
             1902,
@@ -866,7 +866,7 @@
           "idx": 4,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.918,
+          "score": 0.916,
           "bbox": [
             840,
             1933,
@@ -879,7 +879,7 @@
           "idx": 5,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.865,
+          "score": 0.864,
           "bbox": [
             497,
             337,
@@ -892,7 +892,7 @@
           "idx": 6,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.912,
+          "score": 0.91,
           "bbox": [
             715,
             1933,
@@ -905,20 +905,7 @@
           "idx": 7,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.884,
-          "bbox": [
-            714,
-            1808,
-            797,
-            1839
-          ],
-          "latex": "3 7 \\pm 2"
-        },
-        {
-          "idx": 8,
-          "label": "inline_formula",
-          "label_zh": "行内公式",
-          "score": 0.876,
+          "score": 0.874,
           "bbox": [
             839,
             1871,
@@ -928,23 +915,23 @@
           "latex": "{ \\bf 2 . 2 \\pm . 3 }"
         },
         {
+          "idx": 8,
+          "label": "inline_formula",
+          "label_zh": "行内公式",
+          "score": 0.88,
+          "bbox": [
+            714,
+            1808,
+            797,
+            1839
+          ],
+          "latex": "3 7 \\pm 2"
+        },
+        {
           "idx": 9,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.881,
-          "bbox": [
-            1273,
-            1932,
-            1385,
-            1965
-          ],
-          "latex": "{ \\bf . 1 5 \\pm . 0 1 }"
-        },
-        {
-          "idx": 10,
-          "label": "inline_formula",
-          "label_zh": "行内公式",
-          "score": 0.872,
+          "score": 0.869,
           "bbox": [
             572,
             1870,
@@ -954,10 +941,23 @@
           "latex": "2 . 7 \\pm . 2"
         },
         {
+          "idx": 10,
+          "label": "inline_formula",
+          "label_zh": "行内公式",
+          "score": 0.879,
+          "bbox": [
+            1273,
+            1932,
+            1385,
+            1965
+          ],
+          "latex": "{ \\bf . 1 5 \\pm . 0 1 }"
+        },
+        {
           "idx": 11,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.893,
+          "score": 0.891,
           "bbox": [
             572,
             1933,
@@ -983,7 +983,7 @@
           "idx": 13,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.876,
+          "score": 0.872,
           "bbox": [
             1269,
             1902,
@@ -996,7 +996,7 @@
           "idx": 14,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.836,
+          "score": 0.838,
           "bbox": [
             1250,
             336,
@@ -1009,7 +1009,7 @@
           "idx": 15,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.875,
+          "score": 0.872,
           "bbox": [
             1098,
             1933,
@@ -1022,7 +1022,7 @@
           "idx": 16,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.811,
+          "score": 0.812,
           "bbox": [
             572,
             1840,
@@ -1035,7 +1035,7 @@
           "idx": 17,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.82,
+          "score": 0.815,
           "bbox": [
             1268,
             1871,
@@ -1048,20 +1048,7 @@
           "idx": 18,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.872,
-          "bbox": [
-            968,
-            1903,
-            1069,
-            1933
-          ],
-          "latex": "{ \\bf 2 . 8 \\pm . 1 }"
-        },
-        {
-          "idx": 19,
-          "label": "inline_formula",
-          "label_zh": "行内公式",
-          "score": 0.82,
+          "score": 0.816,
           "bbox": [
             838,
             1842,
@@ -1071,23 +1058,10 @@
           "latex": "{ \\bf 3 5 \\pm 2 }"
         },
         {
-          "idx": 20,
+          "idx": 19,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.879,
-          "bbox": [
-            838,
-            1808,
-            922,
-            1839
-          ],
-          "latex": "3 7 \\pm 2"
-        },
-        {
-          "idx": 21,
-          "label": "inline_formula",
-          "label_zh": "行内公式",
-          "score": 0.825,
+          "score": 0.826,
           "bbox": [
             714,
             1841,
@@ -1097,10 +1071,36 @@
           "latex": "3 3 \\pm 2"
         },
         {
+          "idx": 20,
+          "label": "inline_formula",
+          "label_zh": "行内公式",
+          "score": 0.87,
+          "bbox": [
+            968,
+            1903,
+            1069,
+            1933
+          ],
+          "latex": "{ \\bf 2 . 8 \\pm . 1 }"
+        },
+        {
+          "idx": 21,
+          "label": "inline_formula",
+          "label_zh": "行内公式",
+          "score": 0.87,
+          "bbox": [
+            838,
+            1808,
+            922,
+            1839
+          ],
+          "latex": "3 7 \\pm 2"
+        },
+        {
           "idx": 22,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.771,
+          "score": 0.763,
           "bbox": [
             572,
             1808,
@@ -1113,20 +1113,7 @@
           "idx": 23,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.893,
-          "bbox": [
-            969,
-            1933,
-            1060,
-            1964
-          ],
-          "latex": "1 8 \\pm . 3"
-        },
-        {
-          "idx": 24,
-          "label": "inline_formula",
-          "label_zh": "行内公式",
-          "score": 0.858,
+          "score": 0.856,
           "bbox": [
             573,
             1903,
@@ -1136,12 +1123,12 @@
           "latex": "3 3 \\pm 1"
         },
         {
-          "idx": 25,
+          "idx": 24,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.834,
+          "score": 0.83,
           "bbox": [
-            969,
+            968,
             1871,
             1066,
             1901
@@ -1149,10 +1136,23 @@
           "latex": "6 . 0 \\pm . 6"
         },
         {
+          "idx": 25,
+          "label": "inline_formula",
+          "label_zh": "行内公式",
+          "score": 0.889,
+          "bbox": [
+            969,
+            1933,
+            1060,
+            1964
+          ],
+          "latex": "1 8 \\pm . 3"
+        },
+        {
           "idx": 26,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.765,
+          "score": 0.772,
           "bbox": [
             453,
             1678,
@@ -1165,7 +1165,7 @@
           "idx": 27,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.873,
+          "score": 0.872,
           "bbox": [
             839,
             1903,
@@ -1178,11 +1178,11 @@
           "idx": 28,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.779,
+          "score": 0.77,
           "bbox": [
             1268,
             1841,
-            1359,
+            1358,
             1870
           ],
           "latex": "{ \\bf 2 5 \\pm 5 }"
@@ -1191,7 +1191,7 @@
           "idx": 29,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.892,
+          "score": 0.889,
           "bbox": [
             714,
             1871,
@@ -1204,7 +1204,7 @@
           "idx": 30,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.803,
+          "score": 0.807,
           "bbox": [
             461,
             1900,
@@ -1217,33 +1217,33 @@
           "idx": 31,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.858,
+          "score": 0.747,
           "bbox": [
-            1101,
-            1808,
-            1208,
-            1839
+            1099,
+            1840,
+            1197,
+            1870
           ],
-          "latex": "1 7 0 \\pm 2 0"
+          "latex": "4 2 \\pm 1 0"
         },
         {
           "idx": 32,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.861,
+          "score": 0.7,
           "bbox": [
             968,
-            1809,
-            1057,
-            1839
+            1840,
+            1054,
+            1869
           ],
-          "latex": "{ \\bf 3 6 \\pm 2 }"
+          "latex": "3 6 \\pm 2"
         },
         {
           "idx": 33,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.626,
+          "score": 0.628,
           "bbox": [
             1329,
             364,
@@ -1256,7 +1256,7 @@
           "idx": 34,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.793,
+          "score": 0.794,
           "bbox": [
             1099,
             1870,
@@ -1269,7 +1269,20 @@
           "idx": 35,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.861,
+          "score": 0.855,
+          "bbox": [
+            1101,
+            1808,
+            1208,
+            1839
+          ],
+          "latex": "1 7 0 \\pm 2 0"
+        },
+        {
+          "idx": 36,
+          "label": "inline_formula",
+          "label_zh": "行内公式",
+          "score": 0.856,
           "bbox": [
             1272,
             1808,
@@ -1279,30 +1292,17 @@
           "latex": ". 3 8 \\pm . 1"
         },
         {
-          "idx": 36,
-          "label": "inline_formula",
-          "label_zh": "行内公式",
-          "score": 0.705,
-          "bbox": [
-            968,
-            1840,
-            1054,
-            1869
-          ],
-          "latex": "3 6 \\pm 2"
-        },
-        {
           "idx": 37,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.754,
+          "score": 0.852,
           "bbox": [
-            1099,
-            1840,
-            1197,
-            1870
+            968,
+            1809,
+            1057,
+            1839
           ],
-          "latex": "4 2 \\pm 1 0"
+          "latex": "{ \\bf 3 6 \\pm 2 }"
         }
       ],
       "img_rel": "output/fpga_pure_demo/02_hamiltonian_nn_16p/pages/page_007.jpg"
@@ -1328,7 +1328,7 @@
           "score": 0.94,
           "bbox": [
             728,
-            430,
+            431,
             927,
             472
           ],
@@ -1338,7 +1338,7 @@
           "idx": 2,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.873,
+          "score": 0.874,
           "bbox": [
             1121,
             839,
@@ -1351,7 +1351,7 @@
           "idx": 3,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.863,
+          "score": 0.862,
           "bbox": [
             499,
             1032,
@@ -1364,7 +1364,7 @@
           "idx": 4,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.857,
+          "score": 0.859,
           "bbox": [
             1329,
             778,
@@ -1377,7 +1377,7 @@
           "idx": 5,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.843,
+          "score": 0.845,
           "bbox": [
             345,
             562,
@@ -1390,7 +1390,7 @@
           "idx": 6,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.699,
+          "score": 0.703,
           "bbox": [
             886,
             532,
@@ -1471,7 +1471,7 @@
           "idx": 1,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.885,
+          "score": 0.878,
           "bbox": [
             298,
             1503,
@@ -1484,7 +1484,7 @@
           "idx": 2,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.625,
+          "score": 0.62,
           "bbox": [
             464,
             1808,
@@ -1497,7 +1497,7 @@
           "idx": 3,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.676,
+          "score": 0.681,
           "bbox": [
             814,
             1592,
@@ -1510,7 +1510,7 @@
           "idx": 4,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.669,
+          "score": 0.667,
           "bbox": [
             1315,
             1807,
@@ -1530,8 +1530,8 @@
         "图注": 4,
         "正文": 2,
         "页码": 1,
-        "行内公式": 1,
         "节标题": 1,
+        "行内公式": 1,
         "图片": 1
       },
       "inline_formulas": 1,
@@ -1541,7 +1541,7 @@
           "idx": 1,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.846,
+          "score": 0.845,
           "bbox": [
             1310,
             1898,
@@ -1558,8 +1558,8 @@
       "layout_total": 24,
       "layout_counts": {
         "正文": 1,
-        "图注": 4,
         "图表": 18,
+        "图注": 4,
         "页码": 1
       },
       "inline_formulas": 0,
@@ -1576,8 +1576,8 @@
         "图注": 2,
         "节标题": 1,
         "页码": 1,
-        "行内公式": 8,
-        "图表": 6
+        "图表": 6,
+        "行内公式": 8
       },
       "inline_formulas": 8,
       "display_formulas": 0,
@@ -1586,7 +1586,7 @@
           "idx": 1,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.765,
+          "score": 0.75,
           "bbox": [
             1292,
             389,
@@ -1599,7 +1599,7 @@
           "idx": 2,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.75,
+          "score": 0.729,
           "bbox": [
             608,
             1837,
@@ -1612,20 +1612,7 @@
           "idx": 3,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.619,
-          "bbox": [
-            701,
-            580,
-            793,
-            612
-          ],
-          "latex": "8 . 0 \\pm 2"
-        },
-        {
-          "idx": 4,
-          "label": "inline_formula",
-          "label_zh": "行内公式",
-          "score": 0.644,
+          "score": 0.604,
           "bbox": [
             949,
             581,
@@ -1635,13 +1622,26 @@
           "latex": "4 9 \\pm 4 8"
         },
         {
+          "idx": 4,
+          "label": "inline_formula",
+          "label_zh": "行内公式",
+          "score": 0.585,
+          "bbox": [
+            701,
+            580,
+            793,
+            612
+          ],
+          "latex": "8 . 0 \\pm 2"
+        },
+        {
           "idx": 5,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.656,
+          "score": 0.624,
           "bbox": [
             817,
-            580,
+            581,
             922,
             612
           ],
@@ -1651,7 +1651,7 @@
           "idx": 6,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.592,
+          "score": 0.563,
           "bbox": [
             558,
             580,
@@ -1664,7 +1664,7 @@
           "idx": 7,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.574,
+          "score": 0.547,
           "bbox": [
             1254,
             580,
@@ -1677,12 +1677,12 @@
           "idx": 8,
           "label": "inline_formula",
           "label_zh": "行内公式",
-          "score": 0.535,
+          "score": 0.508,
           "bbox": [
             1071,
             581,
             1228,
-            612
+            613
           ],
           "latex": "\\mathbf { 1 . 1 e 4 \\pm 8 e 3 }"
         }
@@ -1693,8 +1693,8 @@
       "page_no": 16,
       "layout_total": 7,
       "layout_counts": {
-        "图注": 3,
         "图表": 2,
+        "图注": 3,
         "页码": 1,
         "正文": 1
       },

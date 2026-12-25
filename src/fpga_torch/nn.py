@@ -320,6 +320,9 @@ class FusedFFN(nn.Module):
         if self.tripped and self._host_fb is not None:
             self.host_calls += 1
             return self._run_host_fallback(x)
+        if getattr(self, "yield_when_busy", False) and self._host_fb is not None and self.fpga_device.is_busy:
+            self.host_calls += 1
+            return self._run_host_fallback(x)
         orig_shape = x.shape
         x_2d = x.unsqueeze(0) if x.ndim == 1 else x.reshape(-1, orig_shape[-1])
         if (
@@ -899,6 +902,10 @@ class FpgaConv2d(nn.Module):
         self.handle_id, self.pad_in, self.pad_out, self.orig_out = hid, pad_in, pad_out, orig_out
         self._pool_epoch = device.pool_epoch
         self.fpga_calls = 0
+        self.host_calls = 0
+        self.yield_when_busy = False
+        self._cpu_w: torch.Tensor | None = w_2d.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        self._cpu_b: torch.Tensor | None = b_1d.detach().to(device="cpu", dtype=torch.float32).contiguous() if b_1d is not None else None
 
     @classmethod
     def from_conv2d(
@@ -943,6 +950,16 @@ class FpgaConv2d(nn.Module):
         else:
             cols = torch.nn.functional.unfold(x, kernel_size=(kh, kw), padding=(ph, pw), stride=(sh, sw))
             x_2d = cols.transpose(1, 2).contiguous().reshape(-1, self.in_features)
+        if self.yield_when_busy and self._cpu_w is not None and self.fpga_device.is_busy:
+            self.host_calls += 1
+            y_2d = torch.nn.functional.linear(x_2d.float(), self._cpu_w, self._cpu_b)
+            if self.act_mode == ACT_RELU:
+                y_2d = torch.relu(y_2d)
+            elif self.act_mode == ACT_GELU:
+                y_2d = torch.nn.functional.gelu(y_2d)
+            elif self.act_mode == ACT_SILU:
+                y_2d = torch.nn.functional.silu(y_2d)
+            return y_2d.to(device=x.device, dtype=x.dtype).reshape(bsz, out_h, out_w, self.out_channels).permute(0, 3, 1, 2).contiguous()
         self.fpga_calls += 1
         y_2d = self.fpga_device.exec_linear(
             handle_id=self.handle_id, x_2d=x_2d, pad_in=self.pad_in, out_f=self.out_channels,

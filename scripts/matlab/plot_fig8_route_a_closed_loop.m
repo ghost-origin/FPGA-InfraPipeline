@@ -61,8 +61,8 @@ yline(10.0, ':', 'Color', cRed, 'LineWidth', 1.1);
 text(3.55, 94.5, 'FPGA 90% 占空线', 'Color', [0.05 0.45 0.41], 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
 text(4.06, 25.5, 'PC 10% 红线', 'Color', cRed, 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
 ylim([0 112]); ylabel('占空与效率 (%)', 'FontSize', 10, 'FontWeight', 'bold');
-title('(b) 16 页实测：旧版逐层 RPC 对比路线甲增强版 (187.1s -> 98.2s)', 'FontSize', 10.6, 'FontWeight', 'bold');
-legend({'旧版逐层 RPC (187.05 s)', '连续批+双槽乒乓版 (98.17 s)'}, ...
+title('(b) 16 页实测：旧版逐层 RPC 对比路线甲终版 (187.1s -> 88.9s)', 'FontSize', 10.6, 'FontWeight', 'bold');
+legend({'旧版逐层 RPC (187.05 s)', '连续批+双槽乒乓+动态让路 (88.93 s)'}, ...
     'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.5);
 grid on; ax = gca; ax.GridAlpha = 0.22; box off;
 
@@ -87,8 +87,8 @@ for j = 1:3
         'HorizontalAlignment', 'center', 'FontSize', 8.4, 'FontWeight', 'bold', 'Color', [0.05 0.45 0.41]);
 end
 ylim([0 595]); ylabel('耗时 (s) / 网络传输量 (MB)', 'FontSize', 10, 'FontWeight', 'bold');
-title('(c) 连续批+双槽乒乓带来的耗时与网流坍塌 (全102式仅 4 批闭环)', 'FontSize', 10.5, 'FontWeight', 'bold');
-legend({'旧版逐层 RPC (10,339 次通信)', '路线甲增强版 (102式仅 4 批头尾传输)'}, ...
+title('(c) 连续批+双槽乒乓+动态让路带来的耗时与网流坍塌 (-87.3%)', 'FontSize', 10.5, 'FontWeight', 'bold');
+legend({'旧版逐层 RPC (10,339 次通信)', '路线甲终版 (102式仅 5 批头尾传输)'}, ...
     'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.4);
 grid on; ax = gca; ax.GridAlpha = 0.22; box off;
 
