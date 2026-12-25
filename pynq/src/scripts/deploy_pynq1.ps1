@@ -133,8 +133,19 @@ if (-not $SkipBuild) {
 
 if ($StartTensorServer) {
     Write-Host "[5.5/6] Starting tensor_server on port $TensorPort with ${CmaMb} MB CMA (xlnk_reset + ladder fallback)..."
-    $startCmd = "echo xilinx | sudo -S bash -c 'sync; echo 3 > /proc/sys/vm/drop_caches'; echo xilinx | sudo -S python3 -c 'from pynq import Xlnk; Xlnk().xlnk_reset()'; for mb in $CmaMb 96 92 88 80; do echo xilinx | sudo -S bash -c `"OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb `$mb > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &`"; sleep 1.2; ss -tln | grep -q ':$TensorPort ' && break; done; cat /home/xilinx/llm_infra/tensor_server.log; ps -ef | grep '[t]ensor_server'; ss -tln | grep ':$TensorPort '"
-    ssh $BoardHost $startCmd
+    $startScript = @"
+echo xilinx | sudo -S bash -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
+echo xilinx | sudo -S python3 -c 'from pynq import Xlnk; Xlnk().xlnk_reset()'
+for mb in $CmaMb 96 92 88 80; do
+    echo xilinx | sudo -S bash -c "OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb \`$mb > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &"
+    sleep 1.2
+    ss -tln | grep -q ':$TensorPort ' && break
+done
+cat /home/xilinx/llm_infra/tensor_server.log
+ps -ef | grep '[t]ensor_server'
+ss -tln | grep ':$TensorPort '
+"@
+    $startScript | ssh $BoardHost "tr -d '\r' | bash -s"
     if ($LASTEXITCODE -ne 0) { throw "tensor_server failed to start or is not listening on port $TensorPort" }
 }
 

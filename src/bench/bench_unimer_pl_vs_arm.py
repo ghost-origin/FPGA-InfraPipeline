@@ -100,24 +100,38 @@ def main() -> None:
         exact += int(eq)
         print(f"  [{i}] {'EXACT' if eq else 'DIFF '} REF={r[:85]} | FPGA={p[:85]}", flush=True)
 
+    # Also test 8-formula Continuous Batching + Dual-Slot 2x4 Ping-Pong in ONE head+tail call!
+    cb_seqs, cb_st = dev.unimer_decode_b4(enc_hs[0:8], max_steps=256, use_fpga=True, in_fp16=True)
+    cb_str = _decode_seqs(m, cb_seqs)
+    cb_exact = sum(1 for r, p in zip(ref_str, cb_str) if r == p)
+    cb_match_b4 = sum(1 for a, b in zip(fpga_str, cb_str) if a == b)
+    print(
+        f"  [CB-PINGPONG 8-in-1] total={cb_st['total_us']/1000:.1f}ms pl={cb_st['pl_us']/1000:.1f}ms "
+        f"ps={cb_st['ps_us']/1000:.1f}ms overlap={cb_st['overlap_us']/1000:.1f}ms steps={cb_st['steps']} "
+        f"exact_ref={cb_exact}/8 bit_match_b4={cb_match_b4}/8",
+        flush=True,
+    )
+
     pl_fix_seqs, pl_fix_st = dev.unimer_decode_b4(enc_hs[0:4], max_steps=20, use_fpga=True, in_fp16=True)
     arm_fix_seqs, arm_fix_st = dev.unimer_decode_b4(enc_hs[0:4], max_steps=20, use_fpga=False, in_fp16=True)
     arm_inl_seqs, arm_inl_st = dev.unimer_decode_b4(enc_hs[4:8], max_steps=64, use_fpga=False, in_fp16=True)
     speedup_disp = arm_fix_st["total_us"] / max(pl_fix_st["total_us"], 1)
     speedup_inl = arm_inl_st["total_us"] / max(fpga_batches[1]["total_us"], 1)
-    pl_share = fpga_batches[0]["pl_us"] / max(fpga_batches[0]["total_us"], 1) * 100.0
+    pl_share = cb_st["pl_us"] / max(cb_st["pl_us"] + cb_st["ps_us"], 1) * 100.0
+    pl_wall_duty = min(100.0, cb_st["pl_us"] / max(cb_st["total_us"], 1) * 100.0)
     print(
         f"\n[SAME-CHIP B=4 DISP 20-step] PL={pl_fix_st['total_us']/1000:.1f} ms vs ARM_NEON_CACHED={arm_fix_st['total_us']/1000:.1f} ms -> SPEEDUP={speedup_disp:.2f}x\n"
         f"[SAME-CHIP B=4 INL  full   ] PL={fpga_batches[1]['total_us']/1000:.1f} ms vs ARM_NEON_CACHED={arm_inl_st['total_us']/1000:.1f} ms -> SPEEDUP={speedup_inl:.2f}x"
     )
     rep = {
         "cma_used_mb": round(cma_mb, 2), "weight_count": w_cnt, "load_ms": round(load_us / 1000.0, 2),
-        "swin_cpu_ms_8crops": round(swin_ms, 2), "exact_match": exact, "total_formulas": len(crops),
-        "pl_batches": fpga_batches, "pl_disp_20step": pl_fix_st, "arm_cached_neon_disp_20step": arm_fix_st,
-        "arm_cached_neon_inl_full": arm_inl_st,
+        "swin_cpu_ms_8crops": round(swin_ms, 2), "exact_match": exact, "cb_exact_match": cb_exact,
+        "cb_bit_match_b4": cb_match_b4, "total_formulas": len(crops),
+        "pl_batches": fpga_batches, "pl_cb_8in1": cb_st, "pl_disp_20step": pl_fix_st,
+        "arm_cached_neon_disp_20step": arm_fix_st, "arm_cached_neon_inl_full": arm_inl_st,
         "same_chip_speedup_disp20": round(speedup_disp, 2), "same_chip_speedup_inl": round(speedup_inl, 2),
-        "pl_time_share_pct": round(pl_share, 2),
-        "samples": [{"ref": r, "fpga": p, "exact": r == p} for r, p in zip(ref_str, fpga_str)],
+        "pl_time_share_pct": round(pl_share, 2), "pl_wall_duty_pct": round(pl_wall_duty, 2),
+        "samples": [{"ref": r, "fpga": p, "cb": c, "exact": r == p} for r, p, c in zip(ref_str, fpga_str, cb_str)],
         "arm_inl_matches_fpga": [_decode_seqs(m, arm_inl_seqs)[i] == fpga_str[4 + i] for i in range(4)],
     }
     out_p = ROOT / "docs" / "bench_unimer_pl_vs_arm.json"

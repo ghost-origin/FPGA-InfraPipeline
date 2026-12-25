@@ -30,6 +30,7 @@ constexpr uint32_t TCAP_W4_COMPACT   = 0x1u;
 constexpr uint32_t TCAP_NEON_FP16    = 0x2u;
 constexpr uint32_t TCAP_OUT_Q8_CHAIN = 0x4u;
 constexpr uint32_t TCAP_STREAM_RECV  = 0x8u;
+constexpr uint32_t TCAP_UNIMER_CB    = 0x10u;
 
 // arg3 flags for TCMD_LOAD_WEIGHT / TCMD_LOAD_COMPACT_W / TCMD_LOAD_LAYERNORM
 constexpr uint32_t TFLAG_HAS_BIAS  = 0x1u;

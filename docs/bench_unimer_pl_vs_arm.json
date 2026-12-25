@@ -1,104 +1,131 @@
 {
   "cma_used_mb": 76.64,
   "weight_count": 57,
-  "load_ms": 4615.04,
-  "swin_cpu_ms_8crops": 1452.16,
+  "load_ms": 4623.53,
+  "swin_cpu_ms_8crops": 1480.93,
   "exact_match": 7,
+  "cb_exact_match": 7,
+  "cb_bit_match_b4": 8,
   "total_formulas": 8,
   "pl_batches": [
     {
-      "pl_us": 8837374,
-      "ps_us": 9706352,
-      "total_us": 18556793,
+      "pl_us": 8663381,
+      "ps_us": 8863932,
+      "overlap_us": 217457,
+      "total_us": 17309856,
       "steps": 197,
       "total_tokens": 549,
-      "wall_ms": 18577.696199994534,
+      "wall_ms": 17330.51300002262,
       "tx_bytes": 774168,
       "rx_bytes": 2236
     },
     {
-      "pl_us": 1542150,
-      "ps_us": 1360989,
-      "total_us": 2913950,
+      "pl_us": 1554495,
+      "ps_us": 1059003,
+      "overlap_us": 290733,
+      "total_us": 2322765,
       "steps": 28,
       "total_tokens": 67,
-      "wall_ms": 2932.7625000150874,
+      "wall_ms": 2341.1932999733835,
       "tx_bytes": 774168,
       "rx_bytes": 308
     }
   ],
+  "pl_cb_8in1": {
+    "pl_us": 10803217,
+    "ps_us": 9961559,
+    "overlap_us": 1515497,
+    "total_us": 19249279,
+    "steps": 225,
+    "total_tokens": 616,
+    "wall_ms": 19286.46919998573,
+    "tx_bytes": 1548312,
+    "rx_bytes": 2520
+  },
   "pl_disp_20step": {
-    "pl_us": 1196850,
-    "ps_us": 1285092,
-    "total_us": 2493011,
+    "pl_us": 1217743,
+    "ps_us": 1066222,
+    "overlap_us": 293360,
+    "total_us": 1990605,
     "steps": 20,
     "total_tokens": 80,
-    "wall_ms": 2511.707400029991,
+    "wall_ms": 2009.0667000040412,
     "tx_bytes": 774168,
     "rx_bytes": 360
   },
   "arm_cached_neon_disp_20step": {
     "pl_us": 0,
-    "ps_us": 23815021,
-    "total_us": 23825829,
+    "ps_us": 23483621,
+    "overlap_us": 0,
+    "total_us": 23490666,
     "steps": 20,
     "total_tokens": 80,
-    "wall_ms": 23843.920700019225,
+    "wall_ms": 23507.68819998484,
     "tx_bytes": 774168,
     "rx_bytes": 360
   },
   "arm_cached_neon_inl_full": {
     "pl_us": 0,
-    "ps_us": 30140386,
-    "total_us": 30150918,
+    "ps_us": 29761578,
+    "overlap_us": 0,
+    "total_us": 29771058,
     "steps": 28,
     "total_tokens": 67,
-    "wall_ms": 30170.567900000606,
+    "wall_ms": 29790.230599988718,
     "tx_bytes": 774168,
     "rx_bytes": 308
   },
-  "same_chip_speedup_disp20": 9.56,
-  "same_chip_speedup_inl": 10.35,
-  "pl_time_share_pct": 47.62,
+  "same_chip_speedup_disp20": 11.8,
+  "same_chip_speedup_inl": 12.82,
+  "pl_time_share_pct": 52.03,
+  "pl_wall_duty_pct": 56.12,
   "samples": [
     {
       "ref": "( { \\bf q } _ { 1 } , { \\bf p } _ { 1 } ) = ( { \\bf q } _ { 0 } , { \\bf p } _ { 0 } ) + \\int _ { t _ { 0 } } ^ { t _ { 1 } } { \\bf S } ( { \\bf q } , { \\bf p } ) d t",
       "fpga": "( { \\bf q } _ { 1 } , { \\bf p } _ { 1 } ) = ( { \\bf q } _ { 0 } , { \\bf p } _ { 0 } ) + \\int _ { t _ { 0 } } ^ { t _ { 1 } } { \\bf S } ( { \\bf q } , { \\bf p } ) d t",
+      "cb": "( { \\bf q } _ { 1 } , { \\bf p } _ { 1 } ) = ( { \\bf q } _ { 0 } , { \\bf p } _ { 0 } ) + \\int _ { t _ { 0 } } ^ { t _ { 1 } } { \\bf S } ( { \\bf q } , { \\bf p } ) d t",
       "exact": true
     },
     {
       "ref": "{ \\frac { d \\mathbf { q } } { d t } } = { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { p } } } , \\quad { \\frac { d \\mathbf { p } } { d t } } = - { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { q } } } .",
       "fpga": "{ \\frac { d \\mathbf { q } } { d t } } = { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { p } } } , \\quad { \\frac { d \\mathbf { p } } { d t } } = - { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { q } } } .",
+      "cb": "{ \\frac { d \\mathbf { q } } { d t } } = { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { p } } } , \\quad { \\frac { d \\mathbf { p } } { d t } } = - { \\frac { \\partial { \\mathcal { H } } } { \\partial \\mathbf { q } } } .",
       "exact": true
     },
     {
       "ref": "\\mathcal { L } _ { H N N } = \\left\\| \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { p } } - \\frac { \\partial \\mathbf { q } } { \\partial t } \\right\\| _ { 2 } + \\left\\| \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { q } } + \\frac { \\partial \\mathbf { p } } { \\partial t } \\right\\| _ { 2 }",
       "fpga": "\\mathcal { L } _ { H N N } = \\left. \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { p } } - \\frac { \\partial \\mathbf { q } } { \\partial t } \\right. _ { 2 } + \\left. \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { q } } + \\frac { \\partial \\mathbf { p } } { \\partial t } \\right. _ { 2 }",
+      "cb": "\\mathcal { L } _ { H N N } = \\left. \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { p } } - \\frac { \\partial \\mathbf { q } } { \\partial t } \\right. _ { 2 } + \\left. \\frac { \\partial \\mathcal { H } _ { \\theta } } { \\partial \\mathbf { q } } + \\frac { \\partial \\mathbf { p } } { \\partial t } \\right. _ { 2 }",
       "exact": false
     },
     {
       "ref": "\\mathcal { H } = \\frac { 1 } { 2 } k q ^ { 2 } + \\frac { p ^ { 2 } } { 2 m }",
       "fpga": "\\mathcal { H } = \\frac { 1 } { 2 } k q ^ { 2 } + \\frac { p ^ { 2 } } { 2 m }",
+      "cb": "\\mathcal { H } = \\frac { 1 } { 2 } k q ^ { 2 } + \\frac { p ^ { 2 } } { 2 m }",
       "exact": true
     },
     {
       "ref": "q ^ { 2 } + p ^ { \\bar { 2 } }",
       "fpga": "q ^ { 2 } + p ^ { \\bar { 2 } }",
+      "cb": "q ^ { 2 } + p ^ { \\bar { 2 } }",
       "exact": true
     },
     {
       "ref": "t _ { 0 }",
       "fpga": "t _ { 0 }",
+      "cb": "t _ { 0 }",
       "exact": true
     },
     {
       "ref": "t _ { 1 }",
       "fpga": "t _ { 1 }",
+      "cb": "t _ { 1 }",
       "exact": true
     },
     {
       "ref": "1 9 ^ { \\mathrm { t h } }",
       "fpga": "1 9 ^ { \\mathrm { t h } }",
+      "cb": "1 9 ^ { \\mathrm { t h } }",
       "exact": true
     }
   ],

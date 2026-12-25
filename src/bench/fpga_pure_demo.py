@@ -96,7 +96,7 @@ def _load_and_offload_models(
             s3_rep = offload_conv2d(
                 layout_model.model.model.backbone.model.encoder.stages[3], fpga_dev,
                 min_params=100_000, max_cma_mb=98.0, precision="w4",
-                module_filter=lambda _p, m: getattr(m, "convolution", None) is not None and m.convolution.kernel_size == (1, 1),
+                module_filter=lambda p, m: ("aggregation" in p) and getattr(m, "convolution", None) is not None and m.convolution.kernel_size == (1, 1),
             )
             s3_ops, s3_params, s3_layers = s3_rep.offloaded_linear, s3_rep.params_offloaded, s3_rep.layer_names
         cma_mb, w_cnt, _load_us = fpga_dev.unimer_load(unimer_board_dir, reset_pool=False)
@@ -306,6 +306,7 @@ def run_fpga_pure_demo(
 
     q_s0: queue.Queue = queue.Queue(maxsize=4)
     q_s2: queue.Queue = queue.Queue(maxsize=6)
+    q_s3_enc: queue.Queue = queue.Queue(maxsize=6)
     errs: list[BaseException] = []
     all_ann_imgs: list = []
     all_pages_meta: list[dict] = []
@@ -345,7 +346,7 @@ def run_fpga_pure_demo(
         finally:
             q_s2.put(None)
 
-    def _s3_worker() -> None:
+    def _s3_swin_worker() -> None:
         try:
             while True:
                 item = q_s2.get()
@@ -353,10 +354,27 @@ def run_fpga_pure_demo(
                     break
                 ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms = item
                 mfd_inputs = _extract_formula_inputs(lay_res)
+                if onboard_runner is not None:
+                    enc_pack = onboard_runner.encode_chunk_swin(mfd_inputs, np_imgs, interline_enable=True)
+                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, enc_pack))
+                else:
+                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, None))
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            q_s3_enc.put(None)
+
+    def _s3_worker() -> None:
+        try:
+            while True:
+                item = q_s3_enc.get()
+                if item is None:
+                    break
+                ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, enc_pack = item
                 ts = time.perf_counter()
                 with torch.inference_mode():
-                    if onboard_runner is not None:
-                        f_pages = onboard_runner.batch_predict(mfd_inputs, np_imgs, interline_enable=True)
+                    if onboard_runner is not None and enc_pack is not None:
+                        f_pages = onboard_runner.decode_chunk_fpga(*enc_pack)
                     else:
                         f_pages = mfr_model.batch_predict(mfd_inputs, np_imgs, batch_size=16, interline_enable=True)
                 s3_ms = (time.perf_counter() - ts) * 1000.0
@@ -387,9 +405,10 @@ def run_fpga_pure_demo(
 
     t0_th = threading.Thread(target=_s0_worker, daemon=True, name="demo_s0")
     t2_th = threading.Thread(target=_s2_worker, daemon=True, name="demo_s2")
-    t3_th = threading.Thread(target=_s3_worker, daemon=True, name="demo_s3")
-    t0_th.start(); t2_th.start(); t3_th.start()
-    t0_th.join(); t2_th.join(); t3_th.join()
+    t3e_th = threading.Thread(target=_s3_swin_worker, daemon=True, name="demo_s3_swin")
+    t3_th = threading.Thread(target=_s3_worker, daemon=True, name="demo_s3_fpga")
+    t0_th.start(); t2_th.start(); t3e_th.start(); t3_th.start()
+    t0_th.join(); t2_th.join(); t3e_th.join(); t3_th.join()
     torch.set_num_threads(orig_thr)
     if errs:
         fpga_dev.close()
@@ -400,9 +419,14 @@ def run_fpga_pure_demo(
     b_ms, w_ms = tel.total_board_us / 1000.0, tel.total_wall_ms
     pl_ms = tel.total_pl_us / 1000.0
     ps_ms = tel.total_ps_us / 1000.0
-    non_dec_b_ms = max(0.0, b_ms - (pl_ms + ps_ms))
+    ov_ms = tel.total_overlap_us / 1000.0
+    unimer_b_ms = tel.total_unimer_board_us / 1000.0
+    non_dec_b_ms = max(0.0, b_ms - unimer_b_ms)
     tot_pl_ms = pl_ms + non_dec_b_ms
     pl_share_pct = round(tot_pl_ms / max(tot_pl_ms + ps_ms, 1e-6) * 100.0, 1) if b_ms > 0 else 0.0
+    pl_wall_duty_pct = round(min(100.0, tot_pl_ms / max(b_ms, 1e-6) * 100.0), 1) if b_ms > 0 else 0.0
+    ps_wall_duty_pct = round(min(100.0, ps_ms / max(b_ms, 1e-6) * 100.0), 1) if b_ms > 0 else 0.0
+    overlap_pct = round(ov_ms / max(b_ms, 1e-6) * 100.0, 1) if b_ms > 0 else 0.0
     ffn_calls = sum(
         m.fpga_calls
         for r in (layout_model.model, mfr_model.model.encoder, mfr_model.model.decoder)
@@ -419,7 +443,9 @@ def run_fpga_pure_demo(
         "total_ops": tel.total_ops, "total_graph_ops": tel.total_graph_ops,
         "total_batch_items": tel.total_batch_items,
         "total_board_ms": round(b_ms, 2), "total_pl_ms": round(tot_pl_ms, 2),
-        "total_ps_ms": round(ps_ms, 2), "pl_share_pct": pl_share_pct,
+        "total_ps_ms": round(ps_ms, 2), "total_overlap_ms": round(ov_ms, 2),
+        "pl_share_pct": pl_share_pct, "pl_wall_duty_pct": pl_wall_duty_pct,
+        "ps_wall_duty_pct": ps_wall_duty_pct, "overlap_pct": overlap_pct,
         "total_wall_ms": round(w_ms, 2),
         "pc_unhidden_s": round(pc_unhidden_s, 2),
         "pc_unhidden_pct": round(pc_unhidden_s / max(exec_s, 1e-6) * 100.0, 1),
@@ -478,7 +504,7 @@ def main() -> None:
     ap.add_argument("--legacy-rpc-decoder", action="store_true")
     ap.add_argument("--no-hgnet-s3", action="store_true")
     ap.add_argument("--max-pages", type=int, default=0)
-    ap.add_argument("--cpu-threads", type=int, default=6)
+    ap.add_argument("--cpu-threads", type=int, default=12)
     args = ap.parse_args()
     os.environ.setdefault("MINERU_LIVE_HUD_JSON", str(ROOT / "tmp" / "live_demo_hud.json"))
     rep = run_fpga_pure_demo(

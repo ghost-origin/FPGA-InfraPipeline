@@ -23,10 +23,10 @@ powershell -ExecutionPolicy Bypass -File "G:/EDA exp/exp_final_optimize_workflow
 
 1. **零 GPU 纯 FPGA 路线甲板内闭环验收模式 `fpga_pure_demo`：拖入任意 PDF 左右分栏实时标注预览**
    1. 打开看板 `http://127.0.0.1:8765`，直接将任意密集公式 PDF 拖入中部虚线拖拽区，或从下拉框选择样例 `02_hamiltonian_nn_16p.pdf`，左侧窗格立即渲染原文档本体 PDF 预览；保持勾选 `启用板内 8 层闭环解码`，点击绿色按钮 `纯 FPGA 高占空解析 (零GPU)` 或在终端执行下方命令。
-   2. 该模式完全不加载 GPU VLM，GPU 显存占用 `0.0 MB`，单板 `81.88 MB` CMA 同时常驻 `UnimerMBartDecoder` 全 8 层加五万词表 `lm_head Q8` 闭环引擎 `76.64 MB`、`HGNetv2 stages.3` 一乘一稠密卷积 `3.56 MB` 与 `RT-DETR 6L` `1.69 MB` 共 `110.38 M` 真实参数，每四条公式仅执行头尾两次通信。实测 `02_hamiltonian_nn_16p.pdf` 全部 16 页共检出 `329` 区域与 `95 + 7` 条公式，核心执行由旧版 `187.05 s` 压降至 **`149.71 s`**，纯板端算力 **`134.64 s`**、板端硬件占空比 **`89.9%`**、墙钟占空比 **`91.6%`**、板墙计算效率 **`98.2%`**、主机未掩蔽占比仅 **`8.4%`**，解码通信流量由 `489.2 MB` 压降至 **`19.9 MB`**，同芯片可编程逻辑对比缓存态双核 ARM NEON 实测加速 **`9.56x` 至 `10.35x`**：
+   2. 该模式完全不加载 GPU VLM，GPU 显存占用 `0.0 MB`，单板 `81.28 MB` CMA 同时常驻 `UnimerMBartDecoder` 全 8 层加五万词表 `lm_head Q8` 连续批处理双槽乒乓引擎 `76.64 MB`、`HGNetv2` 宽聚合一乘一卷积 `2.95 MB` 与 `RT-DETR 6L` `1.69 MB` 共 `109.25 M` 真实参数。实测 `02_hamiltonian_nn_16p.pdf` 全部 16 页共检出 `329` 区域与 `95 + 7` 条公式，全部 102 条公式仅经 `4` 批头尾闭环传输与 `852` 步硬件解码即完成，核心执行由旧版 `187.05 s` 压降至 **`98.17 s`** 提速 **`1.905x`**，纯板端实算 **`84.45 s`** 内含 **`22.39 s`** 双槽真软硬重叠、板端硬件占空比 **`86.0%`**、板墙计算效率 **`98.4%`**、PL 活跃占空 **`74.2%`**，总千兆网流直降 `71.3%` 至 **`146.1 MB`**，同芯片可编程逻辑对比缓存态双核 ARM NEON 实测加速 **`11.80x` 至 `12.82x`**：
 
 ```powershell
-& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/fpga_pure_demo.py" --pdf "G:/EDA exp/exp_final_optimize_workflow/samples/02_hamiltonian_nn_16p.pdf" --chunk-pages 2 --rtdetr-precision w4
+& "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/fpga_pure_demo.py" --pdf "G:/EDA exp/exp_final_optimize_workflow/samples/02_hamiltonian_nn_16p.pdf" --chunk-pages 4 --rtdetr-precision w4 --cpu-threads 6
 & "E:/anaconda/envs/mineru/python.exe" "G:/EDA exp/exp_final_optimize_workflow/src/bench/bench_unimer_pl_vs_arm.py"
 ```
 

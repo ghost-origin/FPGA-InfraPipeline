@@ -644,7 +644,7 @@ static void handle_client(int cfd) {
                 STATUS_OK,
                 6u,
                 4u,
-                TCAP_W4_COMPACT | TCAP_NEON_FP16 | TCAP_OUT_Q8_CHAIN | TCAP_STREAM_RECV,
+                TCAP_W4_COMPACT | TCAP_NEON_FP16 | TCAP_OUT_Q8_CHAIN | TCAP_STREAM_RECV | TCAP_UNIMER_CB,
                 static_cast<uint32_t>(cma_free / 1024),
                 static_cast<uint32_t>(drv.bias_pool_free_bytes() / 1024)
             };
@@ -1046,40 +1046,31 @@ static void handle_client(int cfd) {
         }
 
         if (hdr.cmd == TCMD_UNIMER_DECODE_B4) {
-            int bsz = static_cast<int>(hdr.arg0), src_len = static_cast<int>(hdr.arg1), max_steps = static_cast<int>(hdr.arg2);
+            int n_items = static_cast<int>(hdr.arg0), src_len = static_cast<int>(hdr.arg1), max_steps = static_cast<int>(hdr.arg2);
             bool use_fpga = (hdr.arg3 & UFLAG_USE_FPGA) != 0, in_fp16 = (hdr.arg3 & UFLAG_IN_FP16) != 0;
-            if (!g_unimer.loaded || bsz < 1 || bsz > UMD_MAX_B || src_len < 1 || src_len > UMD_MAX_SRC) {
+            if (!g_unimer.loaded || n_items < 1 || n_items > UMD_MAX_QUEUE_N || src_len < 1 || src_len > UMD_MAX_SRC) {
                 UnimerDecodeResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, 0, 0, 0};
                 send_exact(cfd, &resp, sizeof(resp));
                 return;
             }
-            const size_t n_in = static_cast<size_t>(bsz) * src_len * UMD_D;
+            const size_t n_in = static_cast<size_t>(n_items) * src_len * UMD_D;
             const size_t rx_bytes = n_in * (in_fp16 ? sizeof(uint16_t) : sizeof(float));
             rx_buf.resize(rx_bytes);
             if (!recv_exact(cfd, rx_buf.data(), rx_bytes)) return;
             auto t0 = Clock::now();
-            const float* x_ptr = nullptr;
-            if (in_fp16) {
-                x_f32_tmp.resize(n_in);
-                const uint16_t* hp = reinterpret_cast<const uint16_t*>(rx_buf.data());
-                for (size_t i = 0; i < n_in; ++i) x_f32_tmp[i] = f16_to_f32(hp[i]);
-                x_ptr = x_f32_tmp.data();
-            } else {
-                x_ptr = reinterpret_cast<const float*>(rx_buf.data());
-            }
             std::vector<std::vector<int32_t>> seqs;
             uint32_t pl_us = 0, ps_us = 0, steps = 0;
-            if (!g_unimer.decode_batch(drv, x_ptr, bsz, src_len, max_steps, use_fpga, seqs, pl_us, ps_us, steps)) {
+            if (!g_unimer.decode_queue(drv, rx_buf.data(), in_fp16, n_items, src_len, max_steps, use_fpga, seqs, pl_us, ps_us, steps)) {
                 UnimerDecodeResp resp{STATUS_ERR_BAD_SHAPE, 0, 0, us_since(t0), 0, 0};
                 send_exact(cfd, &resp, sizeof(resp));
                 return;
             }
             uint32_t tot_tok = 0;
-            for (int b = 0; b < bsz; ++b) tot_tok += static_cast<uint32_t>(seqs[b].size());
-            out_buf.resize((static_cast<size_t>(bsz) + tot_tok) * sizeof(uint32_t));
+            for (int b = 0; b < n_items; ++b) tot_tok += static_cast<uint32_t>(seqs[b].size());
+            out_buf.resize((static_cast<size_t>(n_items) + tot_tok) * sizeof(uint32_t));
             uint32_t* lp = reinterpret_cast<uint32_t*>(out_buf.data());
-            int32_t* tp = reinterpret_cast<int32_t*>(out_buf.data() + static_cast<size_t>(bsz) * sizeof(uint32_t));
-            for (int b = 0; b < bsz; ++b) {
+            int32_t* tp = reinterpret_cast<int32_t*>(out_buf.data() + static_cast<size_t>(n_items) * sizeof(uint32_t));
+            for (int b = 0; b < n_items; ++b) {
                 lp[b] = static_cast<uint32_t>(seqs[b].size());
                 if (!seqs[b].empty()) {
                     std::memcpy(tp, seqs[b].data(), seqs[b].size() * sizeof(int32_t));

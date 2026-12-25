@@ -349,16 +349,16 @@ function renderCompare(saved, refs) {
   const netMb = ((fs.total_tx_mb || 0) + (fs.total_rx_mb || 0)).toFixed(1);
   $("cmpSource").textContent = `${d.doc || "02_hamiltonian_nn_16p"} · 零 GPU VLM · Zynq-7020 100 MHz WNS +0.435 ns`;
   $("cmpGrid").innerHTML = `
-    <div class="cmp-box"><div class="kv"><b>Zynq-7020 单板 CMA 权重布局</b><span class="pill ok">${fs.cma_used_mb || 81.9} / 100 MB</span></div>
-      <div class="kv"><span>闭环 8L 解码器 + lm_head Q8</span><b>76.64 MB (81 矩阵全 PL)</b></div>
-      <div class="kv"><span>RT-DETR 6L + HGNetv2 stages.3</span><b>1.69 + 3.56 MB (W4A8)</b></div>
-      <div class="kv"><span>常驻参数 / 硬件算子总调用</span><b>${fs.params_offloaded_m || 110.39} M / ${fs.total_ops || "--"} ops</b></div></div>
-    <div class="cmp-box best"><div class="kv"><b>纯 PL 闭环加速与同芯片对比</b>${tag}</div>
-      <div class="kv"><span>纯 PL 时间占比 / PS 胶水占比</span><b style="color:var(--teal-tx)">${fs.pl_share_pct || "--"}% / ${(100-(fs.pl_share_pct||0)).toFixed(1)}%</b></div>
+    <div class="cmp-box"><div class="kv"><b>Zynq-7020 单板 CMA 权重布局</b><span class="pill ok">${fs.cma_used_mb || 81.28} / 100 MB</span></div>
+      <div class="kv"><span>闭环 8L 解码器 + lm_head Q8</span><b>76.64 MB (连续批处理 + 双槽乒乓)</b></div>
+      <div class="kv"><span>RT-DETR 6L + HGNetv2 Agg 1x1</span><b>1.69 + 2.95 MB (W4A8)</b></div>
+      <div class="kv"><span>常驻参数 / 硬件算子总调用</span><b>${fs.params_offloaded_m || 109.25} M / ${fs.total_ops || "--"} ops</b></div></div>
+    <div class="cmp-box best"><div class="kv"><b>纯 PL 双槽重叠与同芯片对比</b>${tag}</div>
+      <div class="kv"><span>PL 活跃占空 / 双槽 PS||PL 重叠</span><b style="color:var(--teal-tx)">${fs.pl_wall_duty_pct || fs.pl_share_pct || "--"}% / ${((fs.total_overlap_ms||0)/1000).toFixed(2)} s</b></div>
       <div class="kv"><span>同芯片 PL 对比缓存 ARM NEON</span><b style="color:var(--teal-tx)">${spTxt}</b></div>
-      <div class="kv"><span>闭环批数(头尾2次) / 总网流</span><b style="color:var(--teal-tx)">${fs.unimer_batches || "--"} 批 / ${netMb} MB</b></div></div>
+      <div class="kv"><span>闭环头尾批数 / 总千兆网流</span><b style="color:var(--teal-tx)">${fs.unimer_batches || "--"} 批 / ${netMb} MB</b></div></div>
     <div class="cmp-box"><div class="kv"><b>端到端解析产出与占空比</b><span class="pill ok">${d.total_pages || 16} 页完成</span></div>
-      <div class="kv"><span>板端占空 / PC 未掩蔽占比</span><b style="color:var(--teal-tx)">${fs.board_duty_pct || "--"}% / ${fs.pc_unhidden_pct || "--"}%</b></div>
+      <div class="kv"><span>板端占空 / 板墙计算效率</span><b style="color:var(--teal-tx)">${fs.board_duty_pct || "--"}% / ${fs.board_wall_eff_pct || "--"}%</b></div>
       <div class="kv"><span>核心执行 / GPU 显存占用</span><b>${d.exec_s || "--"} s / 0.0 MB</b></div>
       <div class="kv"><span>版面区域检出 / 公式总数</span><b style="color:var(--blue)">${d.total_layout_boxes || "--"} 框 / ${(d.inline_formulas||0)}+${(d.display_formulas||0)} 式</b></div></div>`;
 }

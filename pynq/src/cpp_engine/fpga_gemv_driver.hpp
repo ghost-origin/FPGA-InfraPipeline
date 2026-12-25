@@ -421,6 +421,7 @@ public:
             ? (static_cast<uint32_t>(rows_per_ch >> 5) * static_cast<uint32_t>(batch_size) * 40u)
             : (static_cast<uint32_t>(rows_per_ch) * static_cast<uint32_t>(batch_size) * sizeof(float));
 
+        while ((read_reg(REG_AP_CTRL) & 0x4u) == 0u) {}
         write_reg(REG_ISR, 1u);
         if (slot != last_x_slot_) {
             write_reg(REG_X_IN_LO, x_slot_phy(slot));
@@ -461,7 +462,6 @@ public:
         }
 
         pending_out_bytes_[slot] = static_cast<int>(4u * y_ch_stride);
-        while ((read_reg(REG_AP_CTRL) & 0x4u) == 0u) {}
         asm volatile("dsb sy" ::: "memory");
         write_reg(REG_AP_CTRL, 1u);
         asm volatile("dsb sy" ::: "memory");
@@ -486,16 +486,20 @@ public:
         return static_cast<int>(read_reg(REG_BEST_IDX0));
     }
 
-    void wait_argmax_batch(int* out_idx, int batch_size) {
-        while ((read_reg(REG_AP_CTRL) & 0x2u) == 0u) {}
+    void wait_argmax_batch(int* out_idx, int batch_size, bool* out_early = nullptr) {
+        uint32_t ctrl = read_reg(REG_AP_CTRL);
+        if (out_early) *out_early = (ctrl & 0x2u) != 0u;
+        while ((ctrl & 0x2u) == 0u) ctrl = read_reg(REG_AP_CTRL);
         if (batch_size > 0) out_idx[0] = static_cast<int>(read_reg(REG_BEST_IDX0));
         if (batch_size > 1) out_idx[1] = static_cast<int>(read_reg(REG_BEST_IDX1));
         if (batch_size > 2) out_idx[2] = static_cast<int>(read_reg(REG_BEST_IDX2));
         if (batch_size > 3) out_idx[3] = static_cast<int>(read_reg(REG_BEST_IDX3));
     }
 
-    const float* wait_slot(int slot, float* xout = nullptr) {
-        while ((read_reg(REG_AP_CTRL) & 0x2u) == 0u) {}
+    const float* wait_slot(int slot, float* xout = nullptr, bool* out_early = nullptr) {
+        uint32_t ctrl = read_reg(REG_AP_CTRL);
+        if (out_early) *out_early = (ctrl & 0x2u) != 0u;
+        while ((ctrl & 0x2u) == 0u) ctrl = read_reg(REG_AP_CTRL);
         const int out_bytes = pending_out_bytes_[slot];
         float* yp = y_slot_ptr(slot);
         cma_invalidate_cache(yp, y_slot_phy(slot), out_bytes);
@@ -505,8 +509,10 @@ public:
         return yp;
     }
 
-    const uint64_t* wait_slot_u64(int slot) {
-        while ((read_reg(REG_AP_CTRL) & 0x2u) == 0u) {}
+    const uint64_t* wait_slot_u64(int slot, bool* out_early = nullptr) {
+        uint32_t ctrl = read_reg(REG_AP_CTRL);
+        if (out_early) *out_early = (ctrl & 0x2u) != 0u;
+        while ((ctrl & 0x2u) == 0u) ctrl = read_reg(REG_AP_CTRL);
         const int out_bytes = pending_out_bytes_[slot];
         float* yp = y_slot_ptr(slot);
         cma_invalidate_cache(yp, y_slot_phy(slot), out_bytes);

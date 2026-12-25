@@ -59,10 +59,10 @@ end
 yline(90.0, ':', 'Color', cTeal, 'LineWidth', 1.1);
 yline(10.0, ':', 'Color', cRed, 'LineWidth', 1.1);
 text(3.55, 94.5, 'FPGA 90% 占空线', 'Color', [0.05 0.45 0.41], 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
-text(4.02, 16.5, 'PC 10% 红线', 'Color', cRed, 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
+text(4.06, 25.5, 'PC 10% 红线', 'Color', cRed, 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
 ylim([0 112]); ylabel('占空与效率 (%)', 'FontSize', 10, 'FontWeight', 'bold');
-title('(b) 16 页实测：旧版逐层 RPC 对比路线甲闭环 (187.1s -> 149.7s)', 'FontSize', 10.6, 'FontWeight', 'bold');
-legend({'旧版逐层 RPC (187.05 s)', '路线甲均衡版 (149.71 s)'}, ...
+title('(b) 16 页实测：旧版逐层 RPC 对比路线甲增强版 (187.1s -> 98.2s)', 'FontSize', 10.6, 'FontWeight', 'bold');
+legend({'旧版逐层 RPC (187.05 s)', '连续批+双槽乒乓版 (98.17 s)'}, ...
     'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.5);
 grid on; ax = gca; ax.GridAlpha = 0.22; box off;
 
@@ -72,7 +72,7 @@ cNames = {'16页执行耗时 (s)', '千兆网总流量 (MB)', '解码器交互�
 xE = reordercats(categorical(cNames), cNames);
 oldNet = oFS.total_tx_mb + oFS.total_rx_mb;
 newNet = nFS.total_tx_mb + nFS.total_rx_mb;
-decNewNet = (nFS.unimer_batches * 774168.0) / (1024^2);
+decNewNet = (102.0 * 126.0 * 768.0 * 2.0) / (1024^2);
 decOldNet = max(0, oldNet - 20.0);
 oldV = [oldR.exec_s, oldNet, decOldNet];
 newV = [newR.exec_s, newNet, decNewNet];
@@ -87,29 +87,29 @@ for j = 1:3
         'HorizontalAlignment', 'center', 'FontSize', 8.4, 'FontWeight', 'bold', 'Color', [0.05 0.45 0.41]);
 end
 ylim([0 595]); ylabel('耗时 (s) / 网络传输量 (MB)', 'FontSize', 10, 'FontWeight', 'bold');
-title('(c) 头尾两次通信闭环带来的耗时与网流坍塌 (仅 27 批闭环传输)', 'FontSize', 10.6, 'FontWeight', 'bold');
-legend({'旧版逐层 RPC (10,339 次通信)', '路线甲板内闭环 (解码仅 27 批头尾传输)'}, ...
+title('(c) 连续批+双槽乒乓带来的耗时与网流坍塌 (全102式仅 4 批闭环)', 'FontSize', 10.5, 'FontWeight', 'bold');
+legend({'旧版逐层 RPC (10,339 次通信)', '路线甲增强版 (102式仅 4 批头尾传输)'}, ...
     'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.4);
 grid on; ax = gca; ax.GridAlpha = 0.22; box off;
 
 % (d) Single-Board 100 MB CMA Co-Residency & 110.38M Resident Parameters
 nexttile;
-cmaVals = [76.64, 3.56, 1.69, 18.11];
+cmaVals = [76.64, 2.95, 1.69, 18.72];
 bh4 = barh(1.0, cmaVals, 'stacked', 'BarWidth', 0.44, 'EdgeColor', 'none');
 bh4(1).FaceColor = cTeal; bh4(2).FaceColor = cBlue;
 bh4(3).FaceColor = cPurp; bh4(4).FaceColor = cLight;
 hold on;
-bh5 = barh(2.1, [100.60, 6.64, 3.15], 'stacked', 'BarWidth', 0.44, 'EdgeColor', 'none');
+bh5 = barh(2.1, [100.60, 5.50, 3.15], 'stacked', 'BarWidth', 0.44, 'EdgeColor', 'none');
 bh5(1).FaceColor = cTeal; bh5(2).FaceColor = cBlue; bh5(3).FaceColor = cPurp;
 text(38.3, 1.0, '闭环 8L 解码器 + lm_head Q8 (76.64 MB)', 'HorizontalAlignment', 'center', 'Color', 'w', 'FontSize', 8.0, 'FontWeight', 'bold', 'Interpreter', 'none');
-text(91.0, 1.0, '余量 18.1MB', 'HorizontalAlignment', 'center', 'Color', cGray, 'FontSize', 7.8, 'FontWeight', 'bold');
+text(90.6, 1.0, '余量 18.7MB', 'HorizontalAlignment', 'center', 'Color', cGray, 'FontSize', 7.8, 'FontWeight', 'bold');
 text(50.3, 2.1, '闭环 8L + lm_head (100.60 M 参数)', 'HorizontalAlignment', 'center', 'Color', 'w', 'FontSize', 8.0, 'FontWeight', 'bold', 'Interpreter', 'none');
-text(111.5, 2.1, '共 110.38 M', 'HorizontalAlignment', 'left', 'Color', [0.06 0.09 0.16], 'FontSize', 8.0, 'FontWeight', 'bold');
+text(110.5, 2.1, '共 109.25 M', 'HorizontalAlignment', 'left', 'Color', [0.06 0.09 0.16], 'FontSize', 8.0, 'FontWeight', 'bold');
 yticks([1.0, 2.1]); yticklabels({'单板 CMA (MB)', '常驻参数 (M)'});
 xlim([0 128]); ylim([0.3 2.85]);
 xlabel('CMA 容量 (MB) / 常驻参数规模 (Million)', 'FontSize', 10, 'FontWeight', 'bold');
 title('(d) 单卡 100 MB CMA 三模块零重编译同驻布局 (零 GPU 显存)', 'FontSize', 10.6, 'FontWeight', 'bold');
-lgd4 = legend({'闭环 8L 解码 + lm_head Q8 (76.64 MB)', 'HGNetv2 stages.3 1x1 Conv (3.56 MB)', 'RT-DETR 6L FFN (1.69 MB)', '剩余安全池'}, ...
+lgd4 = legend({'闭环 8L 解码 + lm_head Q8 (76.64 MB)', 'HGNetv2 Agg 1x1 Conv (2.95 MB)', 'RT-DETR 6L FFN (1.69 MB)', '剩余安全池'}, ...
     'Location', 'northoutside', 'NumColumns', 2, 'Box', 'off', 'FontSize', 7.8);
 lgd4.Interpreter = 'none';
 grid on; ax = gca; ax.GridAlpha = 0.22; box off;

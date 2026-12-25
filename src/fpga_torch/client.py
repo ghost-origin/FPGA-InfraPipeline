@@ -52,6 +52,7 @@ TCAP_W4_COMPACT = 0x1
 TCAP_NEON_FP16 = 0x2
 TCAP_OUT_Q8_CHAIN = 0x4
 TCAP_STREAM_RECV = 0x8
+TCAP_UNIMER_CB = 0x10
 
 TFLAG_HAS_BIAS = 0x1
 TFLAG_WEIGHT_W4 = 0x2
@@ -191,8 +192,10 @@ class DeviceTelemetry:
     total_graph_ops: int = 0
     total_batch_items: int = 0
     total_board_us: int = 0
+    total_unimer_board_us: int = 0
     total_pl_us: int = 0
     total_ps_us: int = 0
+    total_overlap_us: int = 0
     total_unimer_batches: int = 0
     total_unimer_steps: int = 0
     total_wall_ms: float = 0.0
@@ -949,7 +952,7 @@ class FpgaDevice:
         if enc_hs.ndim != 3 or enc_hs.shape[2] != 768:
             raise FpgaConfigError(f"Expected enc_hs [B, S, 768], got {tuple(enc_hs.shape)}")
         bsz, src_len = int(enc_hs.shape[0]), int(enc_hs.shape[1])
-        if bsz < 1 or bsz > 4 or src_len < 1 or src_len > 128:
+        if bsz < 1 or bsz > 64 or src_len < 1 or src_len > 128:
             raise FpgaConfigError(f"Unsupported bsz={bsz} src_len={src_len}")
         x_np = enc_hs.detach().to("cpu", torch.float16 if in_fp16 else torch.float32).contiguous().numpy()
         flags = (UFLAG_USE_FPGA if use_fpga else 0) | (UFLAG_IN_FP16 if in_fp16 else 0)
@@ -979,17 +982,20 @@ class FpgaDevice:
             for ln in lens:
                 seqs.append(list(toks[pos : pos + ln]))
                 pos += ln
-            ckv_t = (bsz * src_len + 3) // 4
+            ckv_t = bsz * ((src_len + 3) // 4)
             wb = ckv_t * 3_981_312 + steps * 76_377_600
-            eff_wb = (bsz * src_len) * 3_981_312 + steps * 76_377_600 * bsz
-            eff_qb = (bsz * src_len) * 7_962_624 + steps * 109_555_200 * bsz
+            eff_wb = (bsz * src_len) * 3_981_312 + n_tok * 76_377_600
+            eff_qb = (bsz * src_len) * 7_962_624 + n_tok * 109_555_200
+            ov_us = min(min(pl_us, ps_us), max(0, pl_us + ps_us - tot_us))
             t = self.telemetry
             t.total_ops += ckv_t * 8 + steps * 49
             t.total_graph_ops += 1
-            t.total_batch_items += bsz * steps
+            t.total_batch_items += n_tok
             t.total_board_us += tot_us
+            t.total_unimer_board_us += tot_us
             t.total_pl_us += pl_us
             t.total_ps_us += ps_us
+            t.total_overlap_us += ov_us
             t.total_unimer_batches += 1
             t.total_unimer_steps += steps
             t.total_wall_ms += wall_ms
@@ -999,7 +1005,7 @@ class FpgaDevice:
             t.total_bytes_tx += tx_b
             t.total_bytes_rx += _UNIMER_RESP_SIZE + pay_b
         return seqs, {
-            "pl_us": pl_us, "ps_us": ps_us, "total_us": tot_us, "steps": steps,
+            "pl_us": pl_us, "ps_us": ps_us, "overlap_us": ov_us, "total_us": tot_us, "steps": steps,
             "total_tokens": n_tok, "wall_ms": wall_ms, "tx_bytes": tx_b, "rx_bytes": _UNIMER_RESP_SIZE + pay_b,
         }
 

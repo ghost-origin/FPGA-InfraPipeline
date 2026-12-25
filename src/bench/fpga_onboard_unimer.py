@@ -1,9 +1,7 @@
-"""Overlapped CPU-Swin -> PYNQ-Z2 closed-loop 8L UnimerMBartDecoder B=4 pipeline."""
+"""Decoupled CPU-Swin -> PYNQ-Z2 Continuous-Batching 8L UnimerMBartDecoder pipeline."""
 
 from __future__ import annotations
 
-import queue
-import threading
 import time
 
 import numpy as np
@@ -15,13 +13,20 @@ from src.fpga_torch import FpgaDevice
 
 
 class OnboardUnimerRunner:
-    """Runs Swin encoder on PC CPU overlapped with closed-loop 8L PL decoding on PYNQ-Z2."""
+    """Graham LPT Continuous-Batching runner with decoupled Swin encode & FPGA decode."""
 
-    def __init__(self, mfr_model: UnimernetModel, fpga_dev: FpgaDevice, max_steps: int = 256) -> None:
+    def __init__(
+        self,
+        mfr_model: UnimernetModel,
+        fpga_dev: FpgaDevice,
+        max_steps: int = 256,
+        max_queue_n: int = 64,
+    ) -> None:
         self.mfr_model = mfr_model
         self.model = mfr_model.model
         self.fpga_dev = fpga_dev
         self.max_steps = int(max_steps)
+        self.max_queue_n = max(4, min(64, int(max_queue_n)))
         self.swin_cpu_s = 0.0
         self.decode_wall_s = 0.0
         self.batches_run = 0
@@ -33,7 +38,10 @@ class OnboardUnimerRunner:
             out.append(latex_rm_whitespace(self.model.tokenizer.token2str(arr)[0]))
         return out
 
-    def batch_predict(self, images_mfd_res: list, images: list, interline_enable: bool = True) -> list:
+    def encode_chunk_swin(
+        self, images_mfd_res: list, images: list, interline_enable: bool = True
+    ) -> tuple[list, list, list[int], torch.Tensor | None]:
+        """Extract crops, Graham LPT descending sort (display first), and run Swin on PC CPU."""
         images_formula_list, backfill_list, image_info = [], [], []
         for mfd_res, image in zip(images_mfd_res, images):
             formula_list, crop_targets = self.mfr_model._build_formula_items(
@@ -41,54 +49,45 @@ class OnboardUnimerRunner:
             )
             for formula_item, (xmin, ymin, xmax, ymax) in crop_targets:
                 crop = image[ymin:ymax, xmin:xmax]
-                image_info.append(((xmax - xmin) * (ymax - ymin), len(backfill_list), crop))
+                is_disp = 1 if formula_item.get("label") == "display_formula" else 0
+                image_info.append((is_disp, (xmax - xmin) * (ymax - ymin), len(backfill_list), crop))
                 backfill_list.append(formula_item)
             images_formula_list.append(formula_list)
         if not image_info:
+            return images_formula_list, backfill_list, [], None
+
+        image_info.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        sorted_idx = [x[2] for x in image_info]
+        sorted_crops = [x[3] for x in image_info]
+        enc_parts: list[torch.Tensor] = []
+        ts = time.perf_counter()
+        with torch.inference_mode():
+            for b0 in range(0, len(sorted_crops), 8):
+                imgs = torch.stack([self.model.transform(c) for c in sorted_crops[b0 : b0 + 8]], dim=0)
+                if imgs.shape[1] == 1:
+                    imgs = imgs.repeat(1, 3, 1, 1)
+                enc_parts.append(self.model.encoder(pixel_values=imgs).last_hidden_state.to(torch.float16))
+        self.swin_cpu_s += time.perf_counter() - ts
+        return images_formula_list, backfill_list, sorted_idx, torch.cat(enc_parts, dim=0)
+
+    def decode_chunk_fpga(
+        self, images_formula_list: list, backfill_list: list, sorted_idx: list[int], enc_hs: torch.Tensor | None
+    ) -> list:
+        """Send up to max_queue_n LPT-sorted visual encodings per continuous-batching FPGA call."""
+        if enc_hs is None or not sorted_idx:
             return images_formula_list
-        image_info.sort(key=lambda x: x[0])
-        sorted_idx = [x[1] for x in image_info]
-        sorted_crops = [x[2] for x in image_info]
-        n_total = len(sorted_crops)
-        q_enc: queue.Queue = queue.Queue(maxsize=3)
-        errs: list[BaseException] = []
-
-        def _swin_worker() -> None:
-            try:
-                for b0 in range(0, n_total, 4):
-                    batch_crops = sorted_crops[b0 : b0 + 4]
-                    ts = time.perf_counter()
-                    imgs = torch.stack([self.model.transform(c) for c in batch_crops], dim=0)
-                    if imgs.shape[1] == 1:
-                        imgs = imgs.repeat(1, 3, 1, 1)
-                    with torch.inference_mode():
-                        enc_hs = self.model.encoder(pixel_values=imgs).last_hidden_state
-                    self.swin_cpu_s += time.perf_counter() - ts
-                    q_enc.put((b0, enc_hs))
-            except BaseException as exc:
-                errs.append(exc)
-            finally:
-                q_enc.put(None)
-
-        th = threading.Thread(target=_swin_worker, daemon=True, name="swin_enc_prefill")
-        th.start()
-        sorted_latex = [""] * n_total
-        while True:
-            item = q_enc.get()
-            if item is None:
-                break
-            b0, enc_hs = item
+        n_total = len(sorted_idx)
+        for s0 in range(0, n_total, self.max_queue_n):
             td = time.perf_counter()
             seqs, _st = self.fpga_dev.unimer_decode_b4(
-                enc_hs, max_steps=self.max_steps, use_fpga=True, in_fp16=True
+                enc_hs[s0 : s0 + self.max_queue_n], max_steps=self.max_steps, use_fpga=True, in_fp16=True
             )
             self.decode_wall_s += time.perf_counter() - td
             self.batches_run += 1
             for off, txt in enumerate(self._decode_tokens(seqs)):
-                sorted_latex[b0 + off] = txt
-        th.join()
-        if errs:
-            raise errs[0]
-        for new_i, txt in enumerate(sorted_latex):
-            backfill_list[sorted_idx[new_i]]["latex"] = txt
+                backfill_list[sorted_idx[s0 + off]]["latex"] = txt
         return images_formula_list
+
+    def batch_predict(self, images_mfd_res: list, images: list, interline_enable: bool = True) -> list:
+        flist, bf, sidx, enc = self.encode_chunk_swin(images_mfd_res, images, interline_enable=interline_enable)
+        return self.decode_chunk_fpga(flist, bf, sidx, enc)

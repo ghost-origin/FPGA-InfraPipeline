@@ -276,8 +276,8 @@ class DemoRunner:
                 docs = pdf_p.stem
                 cmd = [
                     py, str(ROOT / "src" / "bench" / "fpga_pure_demo.py"),
-                    "--pdf", str(pdf_p), "--chunk-pages", "2",
-                    "--rtdetr-precision", "w4",
+                    "--pdf", str(pdf_p), "--chunk-pages", "4",
+                    "--rtdetr-precision", "w4", "--cpu-threads", "6",
                 ]
                 if not use_lm_head:
                     cmd.append("--legacy-rpc-decoder")
