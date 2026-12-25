@@ -16,7 +16,10 @@
   .topbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
   .title h1{margin:0;font-size:18px;font-weight:800}
   .title .sub{font-size:12px;color:var(--sub);margin-top:2px}
-  .ctrl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .ctrl-grp{display:flex;align-items:center;gap:7px;flex-wrap:wrap;background:#fff;border:1px solid var(--bd);border-radius:10px;padding:7px 10px;margin-bottom:8px}
+  .grp-lbl{font-size:11.5px;font-weight:800;padding:3px 9px;border-radius:6px;white-space:nowrap}
+  .grp-lbl.lm{background:#CCFBF1;color:var(--teal-tx)}
+  .grp-lbl.mu{background:#DBEAFE;color:#1D4ED8}
   select,button{font-family:inherit;font-size:12.5px;border-radius:8px;padding:7px 12px;border:1px solid var(--bd);background:#fff;color:var(--ink);cursor:pointer;font-weight:600}
   button.primary{background:var(--blue);border-color:var(--blue);color:#fff}
   button.fpga{background:var(--teal);border-color:var(--teal);color:#fff}
@@ -54,24 +57,31 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="topbar">
+  <div class="topbar" style="margin-bottom:8px">
     <div class="title">
-      <h1>PYNQ-Z2 FPGA + RTX 4060 异构流水实时验收看板</h1>
-      <div class="sub">支持一键触发或自动捕获 PowerShell 命令行运行进度 · 500 ms 实时硬件遥测</div>
+      <h1>PYNQ-Z2 FPGA + RTX 4060 异构推理实时验收看板</h1>
+      <div class="sub">实验一：小语言模型双端工作窃取 · 实验二：MinerU 多模态文档并行流水 · 500 ms 实时遥测与无覆盖轨迹落盘</div>
     </div>
-    <div class="ctrl">
+    <div style="display:flex;align-items:center;gap:8px">
       <select id="docsSel">
         <option value="core">快速规模：16 块 / 39 页</option>
         <option value="all" selected>标准规模：64 块 / 90 页</option>
       </select>
-      <button id="btnWsG" onclick="startRun('ws_gpu_only')">对照基线：纯 GPU 单流</button>
-      <button id="btnWsA" onclick="startRun('ws_gpu_arm')">消融基线：GPU+ARM 尾窃取</button>
-      <button id="btnWsF" class="fpga" onclick="startRun('ws_gpu_fpga')">主方法：GPU+FPGA 尾窃取</button>
-      <button id="btnB1" onclick="startRun('b1_serial')">对照基线：MinerU 串行</button>
-      <button id="btnB3" class="primary" onclick="startRun('b3_fpga_cpm')">旧版胶水对照：MinerU FPGA 卸载</button>
-      <button id="btnV6" class="amber" onclick="startRun('bench_v6')">5秒硬件算子压测</button>
-      <button id="btnStop" class="stop" onclick="stopRun()" disabled>停止</button>
+      <button id="btnStop" class="stop" onclick="stopRun()" disabled>停止当前任务</button>
     </div>
+  </div>
+  <div class="ctrl-grp">
+    <span class="grp-lbl lm">实验一 · 小语言模型生成 (TinyStories-15M)</span>
+    <button id="btnWsG" onclick="startRun('ws_gpu_only')">对照基线：纯 GPU 单流</button>
+    <button id="btnWsA" onclick="startRun('ws_gpu_arm')">消融基线：GPU+ARM 尾窃取</button>
+    <button id="btnWsF" class="fpga" onclick="startRun('ws_gpu_fpga')">主方法：GPU+FPGA 尾窃取</button>
+  </div>
+  <div class="ctrl-grp" style="margin-bottom:12px">
+    <span class="grp-lbl mu">实验二 · MinerU 多模态文档解析</span>
+    <button id="btnB1" onclick="startRun('b1_serial')">对照基线：MinerU 串行</button>
+    <button id="btnB2" onclick="startRun('b2_cpu_cpm')">退化对照：MinerU CPU 并行</button>
+    <button id="btnB3" class="primary" onclick="startRun('b3_fpga_cpm')">主方法：MinerU FPGA 并行流水</button>
+    <button id="btnV6" class="amber" onclick="startRun('bench_v6')">5秒纯硬件算子压测</button>
   </div>
 
   <div class="grid4">
@@ -138,8 +148,8 @@
     <h3>
       <span>同屏对比：主方法与对照基线</span>
       <span style="display:inline-flex;align-items:center;gap:6px">
-        <button id="tabWs" style="padding:3px 9px;font-size:11.5px" class="fpga" onclick="setCmpView('ws')">主方法对比 (双端窃取)</button>
-        <button id="tabMu" style="padding:3px 9px;font-size:11.5px" onclick="setCmpView('mineru')">旧版胶水对比 (MinerU)</button>
+        <button id="tabWs" style="padding:3px 9px;font-size:11.5px" class="fpga" onclick="setCmpView('ws')">实验一：小语言模型生成</button>
+        <button id="tabMu" style="padding:3px 9px;font-size:11.5px" onclick="setCmpView('mineru')">实验二：MinerU 文档解析</button>
         <span class="meta" id="cmpSource" style="margin:0 0 0 6px">就绪</span>
       </span>
     </h3>
@@ -215,7 +225,7 @@ function renderCompare(saved, refs, hud) {
     const tag = (k) => saved[k] ? '<span class="pill ok">现场实测</span>' : '<span class="pill idle">64块参考</span>';
     const sp = (g.wall_s / Math.max(f.wall_s, 0.01)).toFixed(3);
     const pct = ((g.wall_s - f.wall_s) / Math.max(g.wall_s, 0.01) * 100).toFixed(1);
-    $("cmpSource").textContent = "单流 B=1 主方法 vs 对照基线";
+    $("cmpSource").textContent = "实验一 · TinyStories-15M 单流 B=1 生成对比";
     $("cmpGrid").innerHTML = `
       <div class="cmp-box"><div class="kv"><b>无 FPGA：纯 RTX 4060 单流</b>${tag("ws_gpu_only")}</div>
         <div class="kv"><span>总墙上耗时</span><b>${g.wall_s} s</b></div>
@@ -329,7 +339,7 @@ async function poll() {
     ).join("") : '<tr><td colspan="8" style="text-align:center;color:var(--muted)">暂无分块数据</td></tr>';
     $("logCnt").textContent = `${d.logs.length} 行`;
     if (d.logs.length) { const lb = $("logBox"); lb.textContent = d.logs.join("\n"); lb.scrollTop = lb.scrollHeight; }
-    for (const id of ["btnWsG","btnWsA","btnWsF","btnB1","btnB3","btnV6"]) $(id).disabled = d.running;
+    for (const id of ["btnWsG","btnWsA","btnWsF","btnB1","btnB2","btnB3","btnV6"]) $(id).disabled = d.running;
     $("btnStop").disabled = !d.running;
     drawWave(d.history || []);
     renderCompare(d.saved_results || {}, d.ref_baselines || {}, h);

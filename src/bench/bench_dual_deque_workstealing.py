@@ -127,7 +127,12 @@ class _WsHud:
             pass
 
 
-def run_gpu_only(eng: GPULlama2Engine, chunks: list[tuple[int, list[int]]], max_new: int) -> tuple[dict, dict[int, list[int]]]:
+def run_gpu_only(
+    eng: GPULlama2Engine,
+    chunks: list[tuple[int, list[int]]],
+    max_new: int,
+    tok: Llama2Tokenizer | None = None,
+) -> tuple[dict, dict[int, list[int]]]:
     hud = _WsHud("ws_gpu_only", len(chunks), use_fpga=False)
     ref_tokens: dict[int, list[int]] = {}
     tot_toks = 0
@@ -136,10 +141,14 @@ def run_gpu_only(eng: GPULlama2Engine, chunks: list[tuple[int, list[int]]], max_
     for done, (cid, pids) in enumerate(chunks, 1):
         tc0 = time.perf_counter()
         r = eng.generate_full(pids, max_new_tokens=max_new, step_lock=None)
-        chunk_times.append(time.perf_counter() - tc0)
+        dt = time.perf_counter() - tc0
+        chunk_times.append(dt)
         ref_tokens[cid] = r["tokens"]
         tot_toks += len(r["tokens"]) - 1
         hud.step(done, 0, f"纯 GPU 完成分块 {done}/{len(chunks)}")
+        if tok is not None:
+            snip = tok.decode(r["tokens"]).replace("\n", " ").strip()[:86]
+            print(f"[GPU  头 #{cid:02d} | {dt:.2f}s] {snip}", flush=True)
     wall = time.perf_counter() - t0
     summary = {
         "mode": "ws_gpu_only", "total_chunks": len(chunks), "max_new_tokens": max_new,
@@ -162,6 +171,7 @@ def run_worksteal(
     host: str,
     port: int,
     watermark_k: float = 1.05,
+    tok: Llama2Tokenizer | None = None,
 ) -> tuple[dict, dict[int, tuple[str, list[int]]]]:
     mode = "ws_gpu_fpga" if use_fpga else "ws_gpu_arm"
     hud = _WsHud(mode, len(chunks), use_fpga=use_fpga)
@@ -195,6 +205,9 @@ def run_worksteal(
                 st["t_gpu_ema"] = dt if st["t_gpu_ema"] is None else (0.65 * st["t_gpu_ema"] + 0.35 * dt)
                 g_c, b_c, b_ms, b_op = st["gpu_ch"], st["board_ch"], st["board_dec_ms"], st["board_ops"]
             hud.step(g_c, b_c, f"GPU 头部 #{cid} 完成 | 已合拢 {g_c}+{b_c}/{len(chunks)}", b_ms, b_op)
+            if tok is not None:
+                snip = tok.decode(r["tokens"]).replace("\n", " ").strip()[:82]
+                print(f"[GPU  头 #{cid:02d} | {dt:.2f}s] {snip}", flush=True)
         st["gpu_end_s"] = time.perf_counter() - t0
 
     def board_worker() -> None:
@@ -233,6 +246,10 @@ def run_worksteal(
                 g_c, b_c, b_ms, b_op = st["gpu_ch"], st["board_ch"], st["board_dec_ms"], st["board_ops"]
             tag = "FPGA" if use_fpga else "ARM"
             hud.step(g_c, b_c, f"{tag} 尾部窃取 #{cid} | 已合拢 {g_c}+{b_c}/{len(chunks)}", b_ms, b_op)
+            if tok is not None:
+                snip = tok.decode(res.tokens).replace("\n", " ").strip()[:82]
+                tps_c = n_gen / max(dt, 1e-6)
+                print(f"[{tag:4s} 尾 #{cid:02d} | {dt:.2f}s | {tps_c:.1f} tok/s] {snip}", flush=True)
         st["board_end_s"] = time.perf_counter() - t0
 
     tg = threading.Thread(target=gpu_worker, name="ws_gpu")
@@ -333,11 +350,11 @@ def main() -> None:
     arms, ref_fp32, fpga_res = {}, {}, {}
     for m in modes:
         if m == "ws_gpu_only":
-            arms[m], ref_fp32 = run_gpu_only(eng, chunks, args.max_new)
+            arms[m], ref_fp32 = run_gpu_only(eng, chunks, args.max_new, tok=tok)
         elif m == "ws_gpu_arm":
-            arms[m], _ = run_worksteal(eng, chunks, args.max_new, False, args.host, args.port, args.watermark_k)
+            arms[m], _ = run_worksteal(eng, chunks, args.max_new, False, args.host, args.port, args.watermark_k, tok=tok)
         elif m == "ws_gpu_fpga":
-            arms[m], fpga_res = run_worksteal(eng, chunks, args.max_new, True, args.host, args.port, args.watermark_k)
+            arms[m], fpga_res = run_worksteal(eng, chunks, args.max_new, True, args.host, args.port, args.watermark_k, tok=tok)
         else:
             raise ValueError(f"Unsupported mode: {m}")
         s = arms[m]
