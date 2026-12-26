@@ -244,7 +244,7 @@ def _run_version(spec: dict, pdf_path: pathlib.Path, out_root: pathlib.Path) -> 
         "peak_vram_mb": rep["peak_vram_mb"],
     }
     print(f"[DONE {ver}] exec={row['exec_s']}s duty={row['board_duty_pct']}% eff={row['board_wall_eff_pct']}% net={row['net_total_mb']}MB garble={garb_f}/{tot_f}", flush=True)
-    if ver == "v4_1_cold_ignite_lpt64":
+    if ver in ("v4_1_cold_ignite_lpt64", "v4_2_board_microarch"):
         if row["s2_host_fallback_calls"] != 0:
             raise RuntimeError(f"Anti-cheat FAIL: s2_host_fallback_calls={row['s2_host_fallback_calls']} != 0")
         if row["peak_vram_mb"] != 0.0:
@@ -263,7 +263,7 @@ def _run_version(spec: dict, pdf_path: pathlib.Path, out_root: pathlib.Path) -> 
             bad = [f"{k}({msg})" for k, ok, msg in checks if not ok]
             if bad:
                 raise RuntimeError("Workload-equivalence assertion FAIL: " + ", ".join(bad))
-            print("[ASSERT PASS] v4.1 anti-cheat & workload-equivalence 100% verified!", flush=True)
+            print(f"[ASSERT PASS] {ver} anti-cheat & workload-equivalence 100% verified!", flush=True)
     return row
 
 
@@ -296,7 +296,12 @@ def main() -> None:
             "extra_args": ["--chunk-pages", "4", "--rtdetr-precision", "w4", "--cpu-threads", "6"],
         },
         {
-            "ver": "v4_1_cold_ignite_lpt64", "label": "V4.1 冷启点火+64大池 (HEAD)", "commit": "HEAD",
+            "ver": "v4_1_cold_ignite_lpt64", "label": "V4.1 冷启点火+64大池 (2d48ea1)", "commit": "2d48ea1",
+            "board_bin": "tensor_server_v41",
+            "extra_args": ["--chunk-pages", "4", "--rtdetr-precision", "w4", "--cpu-threads", "6"],
+        },
+        {
+            "ver": "v4_2_board_microarch", "label": "V4.2 板端微架构+全局池 (HEAD)", "commit": "HEAD",
             "board_bin": "tensor_server",
             "extra_args": ["--chunk-pages", "4", "--rtdetr-precision", "w4", "--cpu-threads", "6"],
         },

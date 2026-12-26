@@ -22,6 +22,7 @@
 #include "fpga_gemv_driver.hpp"
 #include "gemv_backend.hpp"
 #include "tensor_protocol.hpp"
+#include "unimer_neon_kernels.hpp"
 
 namespace fpga_tensor {
 
@@ -235,95 +236,7 @@ static void umd_arm_gemm_cached(
 }
 #endif
 
-static inline float umd_fast_exp(float x) {
-    if (x < -20.0f) return 0.0f;
-    float kf = std::floor(x * 1.44269504089f + 0.5f);
-    int k = static_cast<int>(kf);
-    float r = x - kf * 0.69314718056f;
-    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * 0.04166667f)));
-    uint32_t eb = static_cast<uint32_t>(k + 127) << 23;
-    float p2; std::memcpy(&p2, &eb, 4);
-    return p * p2;
-}
-
-static void umd_attn_int8(
-    const float* q_all, const int8_t* kq_base, const float* ks_base,
-    const int8_t* vq_base, const float* vs_base,
-    int bsz, int seq_len, int max_seq, float* out_all,
-    const bool* finished = nullptr, const int* lane_lens = nullptr, int slot_base = 0
-) {
-    constexpr float kScale = 0.20412415f;
-    #pragma omp parallel for schedule(static)
-    for (int bh = 0; bh < bsz * UMD_HEADS; ++bh) {
-        const int b = bh >> 4;
-        if (finished && finished[b]) continue;
-        const int h = bh & 15;
-        const int cur_len = lane_lens ? lane_lens[b] : seq_len;
-        const float* qh = q_all + static_cast<size_t>(bh) * UMD_QK_D;
-        const size_t bh_off = (static_cast<size_t>(slot_base + b) * UMD_HEADS + h) * max_seq;
-        const int8_t* kh = kq_base + bh_off * UMD_QK_D;
-        const float* ksh = ks_base + bh_off;
-        const int8_t* vh = vq_base + bh_off * UMD_V_D;
-        const float* vsh = vs_base + bh_off;
-        int8_t qq[UMD_QK_D];
-        float qs = 1.0f;
-        umd_quant_vec_i8(qh, UMD_QK_D, qq, &qs);
-        const float q_ks = qs * kScale;
-#ifdef __ARM_NEON
-        int8x8_t q0 = vld1_s8(qq), q1 = vld1_s8(qq + 8), q2 = vld1_s8(qq + 16);
-#endif
-        float scores[UMD_MAX_T];
-        float mx = -1e30f;
-        for (int s = 0; s < cur_len; ++s) {
-            const int8_t* ks = kh + static_cast<size_t>(s) * UMD_QK_D;
-            int32_t dot = 0;
-#ifdef __ARM_NEON
-            int32x4_t acc = vpaddlq_s16(vmull_s8(q0, vld1_s8(ks)));
-            acc = vpadalq_s16(acc, vmull_s8(q1, vld1_s8(ks + 8)));
-            acc = vpadalq_s16(acc, vmull_s8(q2, vld1_s8(ks + 16)));
-            int32x2_t p2 = vadd_s32(vget_low_s32(acc), vget_high_s32(acc));
-            dot = vget_lane_s32(vpadd_s32(p2, p2), 0);
-#else
-            for (int i = 0; i < UMD_QK_D; ++i) dot += static_cast<int32_t>(qq[i]) * static_cast<int32_t>(ks[i]);
-#endif
-            float sc = static_cast<float>(dot) * ksh[s] * q_ks;
-            scores[s] = sc;
-            if (sc > mx) mx = sc;
-        }
-        float ssum = 0.0f;
-        for (int s = 0; s < cur_len; ++s) {
-            float d = scores[s] - mx;
-            float e = (d > -10.5f) ? umd_fast_exp(d) : 0.0f;
-            scores[s] = e;
-            ssum += e;
-        }
-        const float inv_s = (ssum > 1e-12f) ? (1.0f / ssum) : 0.0f;
-        float* oh = out_all + static_cast<size_t>(bh) * UMD_V_D;
-#ifdef __ARM_NEON
-        float32x4_t o[12];
-        for (int j = 0; j < 12; ++j) o[j] = vdupq_n_f32(0.0f);
-        for (int s = 0; s < cur_len; ++s) {
-            if (scores[s] == 0.0f) continue;
-            float32x4_t vw = vdupq_n_f32(scores[s] * inv_s * vsh[s]);
-            const int8_t* vs = vh + static_cast<size_t>(s) * UMD_V_D;
-            for (int j = 0; j < 6; ++j) {
-                int16x8_t v16 = vmovl_s8(vld1_s8(vs + j * 8));
-                o[j * 2]     = vmlaq_f32(o[j * 2],     vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v16))));
-                o[j * 2 + 1] = vmlaq_f32(o[j * 2 + 1], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v16))));
-            }
-        }
-        for (int j = 0; j < 12; ++j) vst1q_f32(oh + j * 4, o[j]);
-#else
-        std::memset(oh, 0, UMD_V_D * sizeof(float));
-        for (int s = 0; s < cur_len; ++s) {
-            if (scores[s] == 0.0f) continue;
-            const float w = scores[s] * inv_s * vsh[s];
-            const int8_t* vs = vh + static_cast<size_t>(s) * UMD_V_D;
-            for (int i = 0; i < UMD_V_D; ++i) oh[i] += w * static_cast<float>(vs[i]);
-        }
-#endif
-    }
-}
+// Fast NEON attention and fused KV kernels live in unimer_neon_kernels.hpp.
 
 #ifdef USE_PYNQ_FPGA_CMA
 class UnimerDecoderEngine {
@@ -343,9 +256,10 @@ public:
     UmdLayerHandles lh[UMD_LAYERS];
     uint32_t lm_handle = 0;
 
-    // Head-first INT8 KV caches: [layer][batch][head][step][head_dim] (~26.2 MB total)
-    std::vector<int8_t> ck_q, cv_q, sk_q, sv_q;
-    std::vector<float>  ck_s, cv_s, sk_s, sv_s;
+    // Cross-KV: [layer][slot][head][src_len]; Self-KV: compact per-slot dynamic cap (32->64->128->256)
+    std::vector<int8_t> ck_q, cv_q;
+    std::vector<float>  ck_s, cv_s;
+    SlotSelfKV self_kv[UMD_MAX_SLOTS];
 
     ~UnimerDecoderEngine() { close_embed(); }
     void close_embed() {
@@ -425,28 +339,14 @@ public:
         }
 
         const size_t c_slots = static_cast<size_t>(UMD_LAYERS) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_SRC;
-        const size_t s_slots = static_cast<size_t>(UMD_LAYERS) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_T;
         ck_q.assign(c_slots * UMD_QK_D, 0); ck_s.assign(c_slots, 1.0f);
         cv_q.assign(c_slots * UMD_V_D, 0);  cv_s.assign(c_slots, 1.0f);
-        sk_q.assign(s_slots * UMD_QK_D, 0); sk_s.assign(s_slots, 1.0f);
-        sv_q.assign(s_slots * UMD_V_D, 0);  sv_s.assign(s_slots, 1.0f);
+        for (int s = 0; s < UMD_MAX_SLOTS; ++s) self_kv[s].reset(32);
         loaded = true;
         return true;
     }
 
-    static inline float umd_f16_to_f32(uint16_t h) {
-        uint32_t s = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-        uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x03FFu, u = 0;
-        if (e == 0) {
-            if (m != 0) {
-                e = 127 - 14;
-                while ((m & 0x0400u) == 0) { m <<= 1; --e; }
-                u = s | (e << 23) | ((m & 0x03FFu) << 13);
-            } else u = s;
-        } else if (e == 31) u = s | 0x7F800000u | (m << 13);
-        else u = s | ((e + 112u) << 23) | (m << 13);
-        float f; std::memcpy(&f, &u, 4); return f;
-    }
+    static inline float umd_f16_to_f32(uint16_t h) { return umd_f16_to_f32_scalar(h); }
 
     void embed_lookup_add_pos(const int* toks, const int* steps, int bsz, float* out, const bool* dead = nullptr) const {
         uint8_t row_buf[864];
@@ -481,12 +381,15 @@ public:
     }
 
     struct UmdGroup {
-        int slot_id = 0, kv_base = 0, bsz = 0;
+        int slot_id = 0, bsz = 0;
+        int kv_slot[4]  = {0, 1, 2, 3};
         int item_idx[4] = {-1, -1, -1, -1};
         int cur_tok[4]  = {0, 0, 0, 0};
         int step[4]     = {0, 0, 0, 0};
         bool dead[4]    = {true, true, true, true};
-        float h[4 * UMD_D], ln[4 * UMD_D], qkv[4 * 1536], q[4 * 384], attn[4 * UMD_D];
+        float h[4 * UMD_D], ln[4 * UMD_D], q[4 * 384], attn[4 * UMD_D];
+        int8_t attn_xq[4 * UMD_D];
+        float  attn_xs[4 * 24];
         bool has_live() const { for (int i = 0; i < bsz; ++i) if (!dead[i]) return true; return false; }
         int live_count() const { int c = 0; for (int i = 0; i < bsz; ++i) if (!dead[i]) ++c; return c; }
     };
@@ -518,7 +421,7 @@ public:
         bool early = false;
         const float* y = drv.wait_slot(slot, nullptr, &early);
         uint64_t dt = now_us() - t0;
-        if (early && ref_us > 0) pl_us += std::min(dt, ref_us); else { pl_us += dt; ref_us = dt; }
+        if (early) { pl_us += (ref_us > 0) ? std::min(dt, ref_us) : dt; } else { pl_us += dt; ref_us = dt; }
         return y;
     }
 
@@ -526,67 +429,81 @@ public:
         bool early = false;
         drv.wait_slot_u64(slot, &early);
         uint64_t dt = now_us() - t0;
-        if (early && ref_us > 0) pl_us += std::min(dt, ref_us); else { pl_us += dt; ref_us = dt; }
+        if (early) { pl_us += (ref_us > 0) ? std::min(dt, ref_us) : dt; } else { pl_us += dt; ref_us = dt; }
     }
 
     static inline void wait_argmax_honest(pynq_llm::FpgaGemvDriver& drv, int* out_idx, int bsz, uint64_t t0, uint64_t& ref_us, uint64_t& pl_us) {
         bool early = false;
         drv.wait_argmax_batch(out_idx, bsz, &early);
         uint64_t dt = now_us() - t0;
-        if (early && ref_us > 0) pl_us += std::min(dt, ref_us); else { pl_us += dt; ref_us = dt; }
+        if (early) { pl_us += (ref_us > 0) ? std::min(dt, ref_us) : dt; } else { pl_us += dt; ref_us = dt; }
     }
 
-    void copy_kv_slot(int src_s, int dst_s, int src_len, int self_len) {
-        for (int l = 0; l < UMD_LAYERS; ++l) {
-            const size_t cl = static_cast<size_t>(l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_SRC;
-            const size_t sl = static_cast<size_t>(l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_T;
-            for (int h = 0; h < UMD_HEADS; ++h) {
-                const size_t cs = cl + (static_cast<size_t>(src_s) * UMD_HEADS + h) * UMD_MAX_SRC;
-                const size_t cd = cl + (static_cast<size_t>(dst_s) * UMD_HEADS + h) * UMD_MAX_SRC;
-                std::memcpy(ck_q.data() + cd * UMD_QK_D, ck_q.data() + cs * UMD_QK_D, static_cast<size_t>(src_len) * UMD_QK_D);
-                std::memcpy(ck_s.data() + cd, ck_s.data() + cs, static_cast<size_t>(src_len) * sizeof(float));
-                std::memcpy(cv_q.data() + cd * UMD_V_D, cv_q.data() + cs * UMD_V_D, static_cast<size_t>(src_len) * UMD_V_D);
-                std::memcpy(cv_s.data() + cd, cv_s.data() + cs, static_cast<size_t>(src_len) * sizeof(float));
-                if (self_len > 0) {
-                    const size_t ss = sl + (static_cast<size_t>(src_s) * UMD_HEADS + h) * UMD_MAX_T;
-                    const size_t sd = sl + (static_cast<size_t>(dst_s) * UMD_HEADS + h) * UMD_MAX_T;
-                    std::memcpy(sk_q.data() + sd * UMD_QK_D, sk_q.data() + ss * UMD_QK_D, static_cast<size_t>(self_len) * UMD_QK_D);
-                    std::memcpy(sk_s.data() + sd, sk_s.data() + ss, static_cast<size_t>(self_len) * sizeof(float));
-                    std::memcpy(sv_q.data() + sd * UMD_V_D, sv_q.data() + ss * UMD_V_D, static_cast<size_t>(self_len) * UMD_V_D);
-                    std::memcpy(sv_s.data() + sd, sv_s.data() + ss, static_cast<size_t>(self_len) * sizeof(float));
-                }
-            }
+    static inline void stage_prequant_x_slot(pynq_llm::FpgaGemvDriver& drv, int slot, const int8_t* xq, const float* xs, int bsz, const bool* dead) {
+        for (int b = 0; b < bsz; ++b) {
+            if (dead && dead[b]) continue;
+            drv.stage_input_x_slot(slot, xq + static_cast<size_t>(b) * UMD_D, xs + static_cast<size_t>(b) * 24, UMD_D, b);
         }
     }
 
-    void ps_self_attn(UmdGroup& g, int l, uint64_t& ps_us) {
+    void prep_emb_stage(pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, uint64_t& ps_us) const {
+        uint64_t p0 = now_us();
+        embed_lookup_add_pos(g.cur_tok, g.step, g.bsz, g.ln, g.dead);
+        umd_layernorm(ln_emb, g.ln, g.h, g.bsz, g.dead);
+        umd_layernorm(sa_ln[0], g.h, g.ln, g.bsz, g.dead);
+        stage_x_slot(drv, g.slot_id, g.ln, UMD_D, g.bsz, g.dead);
+        ps_us += now_us() - p0;
+    }
+
+    void do_sa_fused(pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, const float* y_hw, int l, uint64_t& ps_us) {
         uint64_t t0 = now_us();
-        const size_t sl_off = static_cast<size_t>(l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_T;
         int lens[4] = {1, 1, 1, 1};
         for (int b = 0; b < g.bsz; ++b) {
             if (g.dead[b]) continue;
             const int st = std::min(g.step[b], UMD_MAX_T - 1);
             lens[b] = st + 1;
-            const float* r = g.qkv + static_cast<size_t>(b) * 1536;
-            std::memcpy(g.q + static_cast<size_t>(b) * 384, r, 384 * sizeof(float));
-            for (int hi = 0; hi < UMD_HEADS; ++hi) {
-                const size_t slot = sl_off + (static_cast<size_t>(g.kv_base + b) * UMD_HEADS + hi) * UMD_MAX_T + st;
-                umd_quant_vec_i8(r + 384 + hi * UMD_QK_D, UMD_QK_D, sk_q.data() + slot * UMD_QK_D, &sk_s[slot]);
-                umd_quant_vec_i8(r + 768 + hi * UMD_V_D, UMD_V_D, sv_q.data() + slot * UMD_V_D, &sv_s[slot]);
-            }
+            if (l == 0) self_kv[g.kv_slot[b]].ensure_step(st, st);
         }
-        umd_attn_int8(g.q, sk_q.data() + sl_off * UMD_QK_D, sk_s.data() + sl_off,
-                      sv_q.data() + sl_off * UMD_V_D, sv_s.data() + sl_off,
-                      g.bsz, 0, UMD_MAX_T, g.attn, g.dead, lens, g.kv_base);
+        umd_sa_untile_attn_pair_stage(y_hw, self_kv, g.kv_slot, l, g.bsz, g.dead, g.step, lens, g.attn_xq, g.attn_xs);
+        stage_prequant_x_slot(drv, g.slot_id, g.attn_xq, g.attn_xs, g.bsz, g.dead);
         ps_us += now_us() - t0;
     }
 
-    void ps_cross_attn(UmdGroup& g, int l, int src_len, uint64_t& ps_us) {
+    void do_ca_fused(pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, const float* y_hw, int l, int src_len, uint64_t& ps_us) const {
         uint64_t t0 = now_us();
+        umd_untile_rows(y_hw, 0, 384, g.bsz, g.dead, g.q, 384);
         const size_t cl_off = static_cast<size_t>(l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_SRC;
-        umd_attn_int8(g.q, ck_q.data() + cl_off * UMD_QK_D, ck_s.data() + cl_off,
-                      cv_q.data() + cl_off * UMD_V_D, cv_s.data() + cl_off,
-                      g.bsz, src_len, UMD_MAX_SRC, g.attn, g.dead, nullptr, g.kv_base);
+        umd_attn_cross_pair_stage(g.q, ck_q.data() + cl_off * UMD_QK_D, ck_s.data() + cl_off,
+                                  cv_q.data() + cl_off * UMD_V_D, cv_s.data() + cl_off,
+                                  g.kv_slot, g.bsz, src_len, UMD_MAX_SRC, g.dead, g.attn_xq, g.attn_xs, nullptr);
+        stage_prequant_x_slot(drv, g.slot_id, g.attn_xq, g.attn_xs, g.bsz, g.dead);
+        ps_us += now_us() - t0;
+    }
+
+    void do_ca_half(pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, const float* y_hw, int l, int src_len, int half, uint64_t& ps_us) const {
+        uint64_t t0 = now_us();
+        const int mid = g.bsz * 4;
+        if (half == 0) umd_untile_rows(y_hw, 0, 384, g.bsz, g.dead, g.q, 384);
+        const size_t cl_off = static_cast<size_t>(l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_SRC;
+        umd_attn_cross_pair_stage(g.q, ck_q.data() + cl_off * UMD_QK_D, ck_s.data() + cl_off,
+                                  cv_q.data() + cl_off * UMD_V_D, cv_s.data() + cl_off,
+                                  g.kv_slot, g.bsz, src_len, UMD_MAX_SRC, g.dead, g.attn_xq, g.attn_xs, nullptr,
+                                  half == 0 ? 0 : mid, half == 0 ? mid : g.bsz * 8);
+        if (half != 0) stage_prequant_x_slot(drv, g.slot_id, g.attn_xq, g.attn_xs, g.bsz, g.dead);
+        ps_us += now_us() - t0;
+    }
+
+    void do_post_ln_fused(pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, const float* y_hw, const UmdLN& ln, uint64_t& ps_us) const {
+        uint64_t t0 = now_us();
+        float means[4];
+        umd_untile_add_res_mean(y_hw, g.bsz, g.h, g.dead, means);
+        int8_t xq[UMD_D];
+        float xs[24];
+        for (int b = 0; b < g.bsz; ++b) {
+            if (g.dead[b]) continue;
+            umd_ln_quant_768(ln.w, ln.b, g.h + static_cast<size_t>(b) * UMD_D, means[b], xq, xs);
+            drv.stage_input_x_slot(g.slot_id, xq, xs, UMD_D, b);
+        }
         ps_us += now_us() - t0;
     }
 
@@ -596,65 +513,73 @@ public:
             const float* kvp = buf + static_cast<size_t>(bi) * 1152;
             for (int h = 0; h < UMD_HEADS; ++h) {
                 const size_t sl = l_off + (static_cast<size_t>(g_slot) * UMD_HEADS + h) * UMD_MAX_SRC + (r_base + bi);
-                umd_quant_vec_i8(kvp + h * UMD_QK_D, UMD_QK_D, ck_q.data() + sl * UMD_QK_D, &ck_s[sl]);
-                umd_quant_vec_i8(kvp + 384 + h * UMD_V_D, UMD_V_D, cv_q.data() + sl * UMD_V_D, &cv_s[sl]);
+                umd_quant_vec_i8_k(kvp + h * UMD_QK_D, UMD_QK_D, ck_q.data() + sl * UMD_QK_D, &ck_s[sl]);
+                umd_quant_vec_i8_k(kvp + 384 + h * UMD_V_D, UMD_V_D, cv_q.data() + sl * UMD_V_D, &cv_s[sl]);
             }
         }
     }
 
     void prefill_one_slot(
         pynq_llm::FpgaGemvDriver& drv, const uint8_t* raw_enc, bool in_fp16, int item_idx,
-        int g_slot, int src_len, bool use_fpga, uint64_t& pl_us, uint64_t& ps_us
+        int g_slot, int src_len, bool use_fpga, uint64_t& pl_us, uint64_t& ps_us,
+        const float* pre_f32 = nullptr
     ) {
         static thread_local float enc_f32[UMD_MAX_SRC * UMD_D];
-        uint64_t tp0 = now_us();
-        const size_t n_el = static_cast<size_t>(src_len) * UMD_D;
-        if (in_fp16) {
-            const uint16_t* hp = reinterpret_cast<const uint16_t*>(raw_enc) + static_cast<size_t>(item_idx) * n_el;
-            for (size_t i = 0; i < n_el; ++i) enc_f32[i] = umd_f16_to_f32(hp[i]);
-        } else {
-            std::memcpy(enc_f32, reinterpret_cast<const float*>(raw_enc) + static_cast<size_t>(item_idx) * n_el, n_el * sizeof(float));
+        const float* enc_ptr = pre_f32;
+        if (!enc_ptr) {
+            uint64_t tp0 = now_us();
+            const size_t n_el = static_cast<size_t>(src_len) * UMD_D;
+            if (in_fp16) {
+                const uint16_t* hp = reinterpret_cast<const uint16_t*>(raw_enc) + static_cast<size_t>(item_idx) * n_el;
+                umd_f16_to_f32_buf(hp, enc_f32, n_el);
+            } else {
+                std::memcpy(enc_f32, reinterpret_cast<const float*>(raw_enc) + static_cast<size_t>(item_idx) * n_el, n_el * sizeof(float));
+            }
+            ps_us += now_us() - tp0;
+            enc_ptr = enc_f32;
         }
-        ps_us += now_us() - tp0;
-        float tile_out[4 * 1152];
-        uint64_t ref_ckv = 0;
-        for (int l = 0; l < UMD_LAYERS; ++l) {
-            const auto* meta = drv.get_handle(lh[l].ckv);
-            if (!use_fpga) {
+        if (!use_fpga) {
+            float tile_out[4 * 1152];
+            for (int l = 0; l < UMD_LAYERS; ++l) {
                 uint64_t a0 = now_us();
+                const auto* meta = drv.get_handle(lh[l].ckv);
                 const uint8_t* wp = mat_ptr(lh[l].ckv);
                 for (int r0 = 0; r0 < src_len; r0 += 4) {
                     int tb = std::min(4, src_len - r0);
-                    umd_arm_gemm_cached(wp, *meta, enc_f32 + static_cast<size_t>(r0) * UMD_D, tb, ACT_LINEAR, tile_out, nullptr);
+                    umd_arm_gemm_cached(wp, *meta, enc_ptr + static_cast<size_t>(r0) * UMD_D, tb, ACT_LINEAR, tile_out, nullptr);
                     scatter_ckv_tile(l, g_slot, tile_out, r0, tb);
                 }
                 ps_us += now_us() - a0;
-                continue;
             }
-            int prev_sl = -1, prev_r0 = 0, prev_tb = 0;
-            uint64_t prev_t0 = 0;
-            for (int r0 = 0, ti = 0; r0 < src_len; r0 += 4, ++ti) {
-                int sl = ti & 1, tb = std::min(4, src_len - r0);
+            return;
+        }
+        int prev_sl = -1, prev_l = 0, prev_r0 = 0, prev_tb = 0, ti = 0;
+        uint64_t prev_t0 = 0, ref_ckv = 0;
+        for (int l = 0; l < UMD_LAYERS; ++l) {
+            for (int r0 = 0; r0 < src_len; r0 += 4, ++ti) {
+                const int sl = ti & 1, tb = std::min(4, src_len - r0);
                 uint64_t p0 = now_us();
-                stage_x_slot(drv, sl, enc_f32 + static_cast<size_t>(r0) * UMD_D, UMD_D, tb, nullptr);
+                stage_x_slot(drv, sl, enc_ptr + static_cast<size_t>(r0) * UMD_D, UMD_D, tb, nullptr);
                 ps_us += now_us() - p0;
                 const float* py = (prev_sl >= 0) ? wait_m_honest(drv, prev_sl, prev_t0, ref_ckv, pl_us) : nullptr;
                 uint64_t t0 = launch_m(drv, sl, lh[l].ckv, tb, ACT_LINEAR, false);
                 if (py) {
                     uint64_t s0 = now_us();
-                    umd_untile_store(py, 1152, prev_tb, tile_out, false, nullptr);
-                    scatter_ckv_tile(l, g_slot, tile_out, prev_r0, prev_tb);
+                    const size_t l_off = static_cast<size_t>(prev_l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_SRC;
+                    umd_untile_scatter_ckv(py, prev_tb, l_off, g_slot, prev_r0, UMD_MAX_SRC,
+                                           ck_q.data(), ck_s.data(), cv_q.data(), cv_s.data());
                     ps_us += now_us() - s0;
                 }
-                prev_sl = sl; prev_r0 = r0; prev_tb = tb; prev_t0 = t0;
+                prev_sl = sl; prev_l = l; prev_r0 = r0; prev_tb = tb; prev_t0 = t0;
             }
-            if (prev_sl >= 0) {
-                const float* ly = wait_m_honest(drv, prev_sl, prev_t0, ref_ckv, pl_us);
-                uint64_t s0 = now_us();
-                umd_untile_store(ly, 1152, prev_tb, tile_out, false, nullptr);
-                scatter_ckv_tile(l, g_slot, tile_out, prev_r0, prev_tb);
-                ps_us += now_us() - s0;
-            }
+        }
+        if (prev_sl >= 0) {
+            const float* ly = wait_m_honest(drv, prev_sl, prev_t0, ref_ckv, pl_us);
+            uint64_t s0 = now_us();
+            const size_t l_off = static_cast<size_t>(prev_l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_SRC;
+            umd_untile_scatter_ckv(ly, prev_tb, l_off, g_slot, prev_r0, UMD_MAX_SRC,
+                                   ck_q.data(), ck_s.data(), cv_q.data(), cv_s.data());
+            ps_us += now_us() - s0;
         }
     }
 
@@ -686,126 +611,234 @@ public:
         ps_us += now_us() - u0;
     }
 
-    void step_single_group(
-        pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, int src_len, bool use_fpga,
+    void step_single_group_arm(
+        pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, int src_len,
         int* next_tok, uint64_t& pl_us, uint64_t& ps_us
     ) {
         uint64_t p0 = now_us();
         embed_lookup_add_pos(g.cur_tok, g.step, g.bsz, g.ln, g.dead);
         umd_layernorm(ln_emb, g.ln, g.h, g.bsz, g.dead);
         ps_us += now_us() - p0;
+        float qkv_tmp[4 * 1536];
         for (int l = 0; l < UMD_LAYERS; ++l) {
             p0 = now_us(); umd_layernorm(sa_ln[l], g.h, g.ln, g.bsz, g.dead); ps_us += now_us() - p0;
-            run_one_grp(drv, g, lh[l].sqkv, g.ln, g.qkv, false, ACT_LINEAR, use_fpga, nullptr, pl_us, ps_us);
-            ps_self_attn(g, l, ps_us);
-            run_one_grp(drv, g, lh[l].so, g.attn, g.h, true, ACT_LINEAR, use_fpga, nullptr, pl_us, ps_us);
-            p0 = now_us(); umd_layernorm(ca_ln[l], g.h, g.ln, g.bsz, g.dead); ps_us += now_us() - p0;
-            run_one_grp(drv, g, lh[l].cq, g.ln, g.q, false, ACT_LINEAR, use_fpga, nullptr, pl_us, ps_us);
-            ps_cross_attn(g, l, src_len, ps_us);
-            run_one_grp(drv, g, lh[l].co, g.attn, g.h, true, ACT_LINEAR, use_fpga, nullptr, pl_us, ps_us);
-            p0 = now_us(); umd_layernorm(fn_ln[l], g.h, g.ln, g.bsz, g.dead); ps_us += now_us() - p0;
-            if (!use_fpga) {
-                uint64_t a0 = now_us();
-                float mid[4 * UMD_FFN], out[4 * UMD_D];
-                umd_arm_gemm_cached(mat_ptr(lh[l].fc1), *drv.get_handle(lh[l].fc1), g.ln, g.bsz, ACT_GELU, mid, nullptr);
-                umd_arm_gemm_cached(mat_ptr(lh[l].fc2), *drv.get_handle(lh[l].fc2), mid, g.bsz, ACT_LINEAR, out, nullptr);
-                for (int b = 0; b < g.bsz; ++b) if (!g.dead[b]) for (int i = 0; i < UMD_D; ++i) g.h[b * UMD_D + i] += out[b * UMD_D + i];
-                ps_us += now_us() - a0;
-            } else {
-                p0 = now_us(); stage_x_slot(drv, g.slot_id, g.ln, UMD_D, g.bsz, g.dead); ps_us += now_us() - p0;
-                uint64_t t0 = launch_m(drv, g.slot_id, lh[l].fc1, g.bsz, ACT_GELU, true), d0 = 0;
-                wait_u64_honest(drv, g.slot_id, t0, d0, pl_us);
-                uint64_t q0 = now_us(); drv.stage_q8_output_to_x_slot(g.slot_id, g.slot_id, UMD_FFN, g.bsz); ps_us += now_us() - q0;
-                t0 = launch_m(drv, g.slot_id, lh[l].fc2, g.bsz, ACT_LINEAR, false); d0 = 0;
-                const float* y = wait_m_honest(drv, g.slot_id, t0, d0, pl_us);
-                uint64_t u0 = now_us(); umd_untile_store(y, UMD_D, g.bsz, g.h, true, g.dead); ps_us += now_us() - u0;
+            run_one_grp(drv, g, lh[l].sqkv, g.ln, qkv_tmp, false, ACT_LINEAR, false, nullptr, pl_us, ps_us);
+            p0 = now_us();
+            int lens[4] = {1, 1, 1, 1};
+            for (int b = 0; b < g.bsz; ++b) {
+                if (g.dead[b]) continue;
+                const int st = std::min(g.step[b], UMD_MAX_T - 1);
+                lens[b] = st + 1;
+                if (l == 0) self_kv[g.kv_slot[b]].ensure_step(st, st);
+                const float* r = qkv_tmp + static_cast<size_t>(b) * 1536;
+                std::memcpy(g.q + static_cast<size_t>(b) * 384, r, 384 * sizeof(float));
+                SlotSelfKV& sk = self_kv[g.kv_slot[b]];
+                for (int hi = 0; hi < UMD_HEADS; ++hi) {
+                    const size_t sl = (static_cast<size_t>(l) * UMD_HEADS + hi) * static_cast<size_t>(sk.cap) + st;
+                    umd_quant_vec_i8_k(r + 384 + hi * UMD_QK_D, UMD_QK_D, sk.kq.data() + sl * UMD_QK_D, &sk.ks[sl]);
+                    umd_quant_vec_i8_k(r + 768 + hi * UMD_V_D,  UMD_V_D,  sk.vq.data() + sl * UMD_V_D,  &sk.vs[sl]);
+                }
             }
+            umd_attn_self_pair_stage(g.q, self_kv, g.kv_slot, l, g.bsz, g.dead, lens, nullptr, nullptr, g.attn);
+            ps_us += now_us() - p0;
+            run_one_grp(drv, g, lh[l].so, g.attn, g.h, true, ACT_LINEAR, false, nullptr, pl_us, ps_us);
+            p0 = now_us(); umd_layernorm(ca_ln[l], g.h, g.ln, g.bsz, g.dead); ps_us += now_us() - p0;
+            run_one_grp(drv, g, lh[l].cq, g.ln, g.q, false, ACT_LINEAR, false, nullptr, pl_us, ps_us);
+            p0 = now_us();
+            const size_t cl_off = static_cast<size_t>(l) * UMD_MAX_SLOTS * UMD_HEADS * UMD_MAX_SRC;
+            umd_attn_cross_pair_stage(g.q, ck_q.data() + cl_off * UMD_QK_D, ck_s.data() + cl_off,
+                                      cv_q.data() + cl_off * UMD_V_D, cv_s.data() + cl_off,
+                                      g.kv_slot, g.bsz, src_len, UMD_MAX_SRC, g.dead, nullptr, nullptr, g.attn);
+            ps_us += now_us() - p0;
+            run_one_grp(drv, g, lh[l].co, g.attn, g.h, true, ACT_LINEAR, false, nullptr, pl_us, ps_us);
+            p0 = now_us(); umd_layernorm(fn_ln[l], g.h, g.ln, g.bsz, g.dead); ps_us += now_us() - p0;
+            uint64_t a0 = now_us();
+            float mid[4 * UMD_FFN], out[4 * UMD_D];
+            umd_arm_gemm_cached(mat_ptr(lh[l].fc1), *drv.get_handle(lh[l].fc1), g.ln, g.bsz, ACT_GELU, mid, nullptr);
+            umd_arm_gemm_cached(mat_ptr(lh[l].fc2), *drv.get_handle(lh[l].fc2), mid, g.bsz, ACT_LINEAR, out, nullptr);
+            for (int b = 0; b < g.bsz; ++b) if (!g.dead[b]) for (int i = 0; i < UMD_D; ++i) g.h[b * UMD_D + i] += out[b * UMD_D + i];
+            ps_us += now_us() - a0;
         }
         p0 = now_us(); umd_layernorm(ln_final, g.h, g.ln, g.bsz, g.dead); ps_us += now_us() - p0;
-        run_one_grp(drv, g, lm_handle, g.ln, nullptr, false, ACT_ARGMAX, use_fpga, next_tok, pl_us, ps_us);
+        run_one_grp(drv, g, lm_handle, g.ln, nullptr, false, ACT_ARGMAX, false, next_tok, pl_us, ps_us);
     }
 
-    void step_dual_pingpong(
-        pynq_llm::FpgaGemvDriver& drv, UmdGroup& g0, UmdGroup& g1, int src_len,
-        int* tok0, int* tok1, uint64_t& pl_us, uint64_t& ps_us, uint64_t ref[7]
-    ) {
-        auto prep_emb = [&](UmdGroup& g) {
-            uint64_t p0 = now_us();
-            embed_lookup_add_pos(g.cur_tok, g.step, g.bsz, g.ln, g.dead);
-            umd_layernorm(ln_emb, g.ln, g.h, g.bsz, g.dead);
-            umd_layernorm(sa_ln[0], g.h, g.ln, g.bsz, g.dead);
-            stage_x_slot(drv, g.slot_id, g.ln, UMD_D, g.bsz, g.dead);
-            ps_us += now_us() - p0;
-        };
-        auto do_sa = [&](UmdGroup& g, const float* y, int l) {
-            uint64_t p0 = now_us(); umd_untile_store(y, 1536, g.bsz, g.qkv, false, g.dead); ps_us += now_us() - p0;
-            ps_self_attn(g, l, ps_us);
-            p0 = now_us(); stage_x_slot(drv, g.slot_id, g.attn, UMD_D, g.bsz, g.dead); ps_us += now_us() - p0;
-        };
-        auto do_post_ln = [&](UmdGroup& g, const float* y, const UmdLN& ln) {
-            uint64_t p0 = now_us();
-            umd_untile_store(y, UMD_D, g.bsz, g.h, true, g.dead);
-            umd_layernorm(ln, g.h, g.ln, g.bsz, g.dead);
-            stage_x_slot(drv, g.slot_id, g.ln, UMD_D, g.bsz, g.dead);
-            ps_us += now_us() - p0;
-        };
-        auto do_ca = [&](UmdGroup& g, const float* y, int l) {
-            uint64_t p0 = now_us(); umd_untile_store(y, 384, g.bsz, g.q, false, g.dead); ps_us += now_us() - p0;
-            ps_cross_attn(g, l, src_len, ps_us);
-            p0 = now_us(); stage_x_slot(drv, g.slot_id, g.attn, UMD_D, g.bsz, g.dead); ps_us += now_us() - p0;
-        };
-
-        prep_emb(g0);
-        uint64_t t0 = launch_m(drv, 0, lh[0].sqkv, g0.bsz, ACT_LINEAR, false), t1 = 0;
-        prep_emb(g1);
-
-        for (int l = 0; l < UMD_LAYERS; ++l) {
-            const float* y0 = wait_m_honest(drv, 0, t0, ref[0], pl_us);
-            t1 = launch_m(drv, 1, lh[l].sqkv, g1.bsz, ACT_LINEAR, false);
-            do_sa(g0, y0, l);
-            const float* y1 = wait_m_honest(drv, 1, t1, ref[0], pl_us);
-            t0 = launch_m(drv, 0, lh[l].so, g0.bsz, ACT_LINEAR, false);
-            do_sa(g1, y1, l);
-
-            y0 = wait_m_honest(drv, 0, t0, ref[1], pl_us);
-            t1 = launch_m(drv, 1, lh[l].so, g1.bsz, ACT_LINEAR, false);
-            do_post_ln(g0, y0, ca_ln[l]);
-            y1 = wait_m_honest(drv, 1, t1, ref[1], pl_us);
-            t0 = launch_m(drv, 0, lh[l].cq, g0.bsz, ACT_LINEAR, false);
-            do_post_ln(g1, y1, ca_ln[l]);
-
-            y0 = wait_m_honest(drv, 0, t0, ref[2], pl_us);
-            t1 = launch_m(drv, 1, lh[l].cq, g1.bsz, ACT_LINEAR, false);
-            do_ca(g0, y0, l);
-            y1 = wait_m_honest(drv, 1, t1, ref[2], pl_us);
-            t0 = launch_m(drv, 0, lh[l].co, g0.bsz, ACT_LINEAR, false);
-            do_ca(g1, y1, l);
-
-            y0 = wait_m_honest(drv, 0, t0, ref[3], pl_us);
-            t1 = launch_m(drv, 1, lh[l].co, g1.bsz, ACT_LINEAR, false);
-            do_post_ln(g0, y0, fn_ln[l]);
-            y1 = wait_m_honest(drv, 1, t1, ref[3], pl_us);
-            t0 = launch_m(drv, 0, lh[l].fc1, g0.bsz, ACT_GELU, true);
-            do_post_ln(g1, y1, fn_ln[l]);
-
-            wait_u64_honest(drv, 0, t0, ref[4], pl_us);
-            uint64_t q0 = now_us(); drv.stage_q8_output_to_x_slot(0, 0, UMD_FFN, g0.bsz); ps_us += now_us() - q0;
-            t0 = launch_m(drv, 0, lh[l].fc2, g0.bsz, ACT_LINEAR, false);
-            y0 = wait_m_honest(drv, 0, t0, ref[5], pl_us);
-            t1 = launch_m(drv, 1, lh[l].fc1, g1.bsz, ACT_GELU, true);
-            do_post_ln(g0, y0, (l + 1 < UMD_LAYERS) ? sa_ln[l + 1] : ln_final);
-
-            wait_u64_honest(drv, 1, t1, ref[4], pl_us);
-            q0 = now_us(); drv.stage_q8_output_to_x_slot(1, 1, UMD_FFN, g1.bsz); ps_us += now_us() - q0;
-            t1 = launch_m(drv, 1, lh[l].fc2, g1.bsz, ACT_LINEAR, false);
-            y1 = wait_m_honest(drv, 1, t1, ref[5], pl_us);
-            if (l + 1 < UMD_LAYERS) t0 = launch_m(drv, 0, lh[l + 1].sqkv, g0.bsz, ACT_LINEAR, false);
-            else t0 = launch_m(drv, 0, lm_handle, g0.bsz, ACT_ARGMAX, false);
-            do_post_ln(g1, y1, (l + 1 < UMD_LAYERS) ? sa_ln[l + 1] : ln_final);
+    inline uint64_t launch_stage(pynq_llm::FpgaGemvDriver& drv, const UmdGroup& g, int stg) const {
+        if (stg == 48) return launch_m(drv, g.slot_id, lm_handle, g.bsz, ACT_ARGMAX, false);
+        const int l = stg / 6, op = stg % 6;
+        switch (op) {
+            case 0: return launch_m(drv, g.slot_id, lh[l].sqkv, g.bsz, ACT_LINEAR, false);
+            case 1: return launch_m(drv, g.slot_id, lh[l].so,   g.bsz, ACT_LINEAR, false);
+            case 2: return launch_m(drv, g.slot_id, lh[l].cq,   g.bsz, ACT_LINEAR, false);
+            case 3: return launch_m(drv, g.slot_id, lh[l].co,   g.bsz, ACT_LINEAR, false);
+            case 4: return launch_m(drv, g.slot_id, lh[l].fc1,  g.bsz, ACT_GELU,   true);
+            default: return launch_m(drv, g.slot_id, lh[l].fc2, g.bsz, ACT_LINEAR, false);
         }
-        wait_argmax_honest(drv, tok0, g0.bsz, t0, ref[6], pl_us);
-        t1 = launch_m(drv, 1, lm_handle, g1.bsz, ACT_ARGMAX, false);
-        wait_argmax_honest(drv, tok1, g1.bsz, t1, ref[6], pl_us);
+    }
+
+    inline const float* wait_stage(
+        pynq_llm::FpgaGemvDriver& drv, const UmdGroup& g, int stg, uint64_t t0,
+        uint64_t ref[5][7], uint64_t& pl_us, int* tok_out
+    ) const {
+        if (stg == 48) {
+            wait_argmax_honest(drv, tok_out, g.bsz, t0, ref[g.bsz][6], pl_us);
+            return nullptr;
+        }
+        const int op = stg % 6;
+        if (op == 4) {
+            wait_u64_honest(drv, g.slot_id, t0, ref[g.bsz][4], pl_us);
+            return nullptr;
+        }
+        return wait_m_honest(drv, g.slot_id, t0, ref[g.bsz][op], pl_us);
+    }
+
+    inline void run_ps_stage(
+        pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, int stg, const float* y,
+        int src_len, uint64_t& ps_us
+    ) {
+        const int l = stg / 6, op = stg % 6;
+        switch (op) {
+            case 0: do_sa_fused(drv, g, y, l, ps_us); break;
+            case 1: do_post_ln_fused(drv, g, y, ca_ln[l], ps_us); break;
+            case 2: do_ca_fused(drv, g, y, l, src_len, ps_us); break;
+            case 3: do_post_ln_fused(drv, g, y, fn_ln[l], ps_us); break;
+            case 4: {
+                uint64_t q0 = now_us();
+                drv.stage_q8_output_to_x_slot(g.slot_id, g.slot_id, UMD_FFN, g.bsz);
+                ps_us += now_us() - q0;
+                break;
+            }
+            default: do_post_ln_fused(drv, g, y, (l + 1 < UMD_LAYERS) ? sa_ln[l + 1] : ln_final, ps_us); break;
+        }
+    }
+
+    void finish_single_fpga(
+        pynq_llm::FpgaGemvDriver& drv, UmdGroup& g, int start_stg, int src_len,
+        int* next_tok, uint64_t& pl_us, uint64_t& ps_us, uint64_t ref[5][7]
+    ) {
+        if (start_stg == 0) prep_emb_stage(drv, g, ps_us);
+        for (int stg = start_stg; stg <= 48; ++stg) {
+            uint64_t t0 = launch_stage(drv, g, stg);
+            const float* y = wait_stage(drv, g, stg, t0, ref, pl_us, next_tok);
+            if (stg < 48) run_ps_stage(drv, g, stg, y, src_len, ps_us);
+        }
+    }
+
+    void run_dual_ring(
+        pynq_llm::FpgaGemvDriver& drv, const uint8_t* raw_enc, bool in_fp16,
+        int n_items, int src_len, int max_steps, UmdGroup& g0, UmdGroup& g1,
+        int& next_q, std::vector<std::vector<int32_t>>& out_seqs,
+        uint64_t& pl_us, uint64_t& ps_us, uint64_t ref[5][7],
+        uint32_t& steps_done, int tok0[4], int tok1[4]
+    ) {
+        auto commit_collect = [&](UmdGroup& g, const int* ntok, int* rb, int* ridx) -> int {
+            int nr = 0;
+            for (int b = 0; b < g.bsz; ++b) {
+                if (g.dead[b]) continue;
+                int nt = std::max(0, std::min(49999, ntok[b]));
+                out_seqs[g.item_idx[b]].push_back(static_cast<int32_t>(nt));
+                ++g.step[b];
+                if (nt == 2 || g.step[b] >= max_steps) {
+                    if (next_q < n_items) { rb[nr] = b; ridx[nr] = next_q++; ++nr; }
+                    else { g.dead[b] = true; g.cur_tok[b] = 1; }
+                } else g.cur_tok[b] = nt;
+            }
+            return nr;
+        };
+        auto run_to_cq = [&](UmdGroup& g, int l) {
+            uint64_t t = launch_stage(drv, g, l * 6 + 0);
+            const float* y = wait_stage(drv, g, l * 6 + 0, t, ref, pl_us, tok0);
+            do_sa_fused(drv, g, y, l, ps_us);
+            t = launch_stage(drv, g, l * 6 + 1);
+            y = wait_stage(drv, g, l * 6 + 1, t, ref, pl_us, tok0);
+            do_post_ln_fused(drv, g, y, ca_ln[l], ps_us);
+        };
+        prep_emb_stage(drv, g0, ps_us);
+        uint64_t tw = launch_stage(drv, g0, 0);
+        prep_emb_stage(drv, g1, ps_us);
+        const float* yw = wait_stage(drv, g0, 0, tw, ref, pl_us, tok0);
+        run_ps_stage(drv, g0, 0, yw, src_len, ps_us);
+        for (int s = 1; s <= 3; ++s) {
+            tw = launch_stage(drv, g0, s);
+            yw = wait_stage(drv, g0, s, tw, ref, pl_us, tok0);
+            run_ps_stage(drv, g0, s, yw, src_len, ps_us);
+        }
+        run_to_cq(g1, 0);
+
+        int a_id = 0, l0 = 0, l1 = 0;
+        while (true) {
+            UmdGroup& A = (a_id == 0) ? g0 : g1;
+            UmdGroup& B = (a_id == 0) ? g1 : g0;
+            int& lA = (a_id == 0) ? l0 : l1;
+            int& lB = (a_id == 0) ? l1 : l0;
+            int* tokA = (a_id == 0) ? tok0 : tok1;
+            int* tokB = (a_id == 0) ? tok1 : tok0;
+
+            uint64_t tB = launch_stage(drv, B, lB * 6 + 2);
+            const float* yB_cq = wait_stage(drv, B, lB * 6 + 2, tB, ref, pl_us, tokB);
+            uint64_t tA = launch_stage(drv, A, lA * 6 + 4);
+            if (ref[A.bsz][4] == 0) {
+                wait_stage(drv, A, lA * 6 + 4, tA, ref, pl_us, tokA);
+                do_ca_half(drv, B, yB_cq, lB, src_len, 0, ps_us);
+            } else {
+                do_ca_half(drv, B, yB_cq, lB, src_len, 0, ps_us);
+                wait_stage(drv, A, lA * 6 + 4, tA, ref, pl_us, tokA);
+            }
+            { uint64_t q0 = now_us(); drv.stage_q8_output_to_x_slot(A.slot_id, A.slot_id, UMD_FFN, A.bsz); ps_us += now_us() - q0; }
+            tA = launch_stage(drv, A, lA * 6 + 5);
+            const float* yA_fc2 = nullptr;
+            if (ref[A.bsz][5] == 0) {
+                yA_fc2 = wait_stage(drv, A, lA * 6 + 5, tA, ref, pl_us, tokA);
+                do_ca_half(drv, B, yB_cq, lB, src_len, 1, ps_us);
+            } else {
+                do_ca_half(drv, B, yB_cq, lB, src_len, 1, ps_us);
+                yA_fc2 = wait_stage(drv, A, lA * 6 + 5, tA, ref, pl_us, tokA);
+            }
+            tB = launch_stage(drv, B, lB * 6 + 3);
+            do_post_ln_fused(drv, A, yA_fc2, (lA + 1 < UMD_LAYERS) ? sa_ln[lA + 1] : ln_final, ps_us);
+            const float* yB_co = wait_stage(drv, B, lB * 6 + 3, tB, ref, pl_us, tokB);
+            if (lA + 1 < UMD_LAYERS) {
+                ++lA;
+                tA = launch_stage(drv, A, lA * 6 + 0);
+                do_post_ln_fused(drv, B, yB_co, fn_ln[lB], ps_us);
+                const float* yA = wait_stage(drv, A, lA * 6 + 0, tA, ref, pl_us, tokA);
+                do_sa_fused(drv, A, yA, lA, ps_us);
+                tA = launch_stage(drv, A, lA * 6 + 1);
+                yA = wait_stage(drv, A, lA * 6 + 1, tA, ref, pl_us, tokA);
+                do_post_ln_fused(drv, A, yA, ca_ln[lA], ps_us);
+                a_id ^= 1;
+                continue;
+            }
+            tA = launch_stage(drv, A, 48);
+            do_post_ln_fused(drv, B, yB_co, fn_ln[lB], ps_us);
+            wait_stage(drv, A, 48, tA, ref, pl_us, tokA);
+            ++steps_done;
+            int rb[4], ridx[4];
+            int nr = commit_collect(A, tokA, rb, ridx);
+            bool want_merge = (next_q >= n_items) && (A.live_count() + B.live_count() <= 4);
+            if (nr == 0 && (!A.has_live() || want_merge)) {
+                finish_single_fpga(drv, B, lB * 6 + 4, src_len, tokB, pl_us, ps_us, ref);
+                ++steps_done;
+                int rb2[4], ridx2[4];
+                commit_collect(B, tokB, rb2, ridx2);
+                break;
+            }
+            if (nr > 0) {
+                uint8_t x_bak[3456];
+                uint64_t b0 = now_us(); drv.read_raw_x_slot(B.slot_id, x_bak, sizeof(x_bak)); ps_us += now_us() - b0;
+                for (int k = 0; k < nr; ++k) {
+                    int b = rb[k];
+                    A.item_idx[b] = ridx[k]; A.cur_tok[b] = 0; A.step[b] = 0; A.dead[b] = false;
+                    self_kv[A.kv_slot[b]].reset(32);
+                    prefill_one_slot(drv, raw_enc, in_fp16, ridx[k], A.kv_slot[b], src_len, true, pl_us, ps_us);
+                }
+                b0 = now_us(); drv.stage_raw_x_slot(B.slot_id, x_bak, sizeof(x_bak)); ps_us += now_us() - b0;
+            }
+            lA = 0;
+            prep_emb_stage(drv, A, ps_us);
+            run_to_cq(A, 0);
+            a_id ^= 1;
+        }
     }
 
     bool decode_queue(
@@ -817,18 +850,19 @@ public:
         if (!loaded || n_items < 1 || n_items > UMD_MAX_QUEUE_N || src_len < 1 || src_len > UMD_MAX_SRC) return false;
         if (max_steps > UMD_MAX_T) max_steps = UMD_MAX_T;
         uint64_t pl_us = 0, ps_us = 0;
-        uint64_t ref[7] = {0, 0, 0, 0, 0, 0, 0};
+        uint64_t ref[5][7]{};
         out_seqs.assign(static_cast<size_t>(n_items), {});
         for (int i = 0; i < n_items; ++i) out_seqs[i].reserve(64);
 
         UmdGroup g0, g1;
-        g0.slot_id = 0; g0.kv_base = 0;
-        g1.slot_id = 1; g1.kv_base = 4;
+        g0.slot_id = 0; for (int b = 0; b < 4; ++b) g0.kv_slot[b] = b;
+        g1.slot_id = 1; for (int b = 0; b < 4; ++b) g1.kv_slot[b] = 4 + b;
         int next_q = 0;
 
-        auto assign_lane = [&](UmdGroup& g, int b, int idx) {
+        auto assign_lane = [&](UmdGroup& g, int b, int idx, const float* pre_f32 = nullptr) {
             g.item_idx[b] = idx; g.cur_tok[b] = 0; g.step[b] = 0; g.dead[b] = false;
-            prefill_one_slot(drv, raw_enc, in_fp16, idx, g.kv_base + b, src_len, use_fpga, pl_us, ps_us);
+            self_kv[g.kv_slot[b]].reset(32);
+            prefill_one_slot(drv, raw_enc, in_fp16, idx, g.kv_slot[b], src_len, use_fpga, pl_us, ps_us, pre_f32);
         };
         g0.bsz = std::min(4, n_items);
         for (int b = 0; b < g0.bsz; ++b) assign_lane(g0, b, next_q++);
@@ -862,7 +896,7 @@ public:
                 for (int b0 = 0; b0 < g0.bsz; ++b0) if (g0.dead[b0]) { dst = b0; break; }
                 if (dst < 0 && g0.bsz < 4) dst = g0.bsz++;
                 if (dst < 0) break;
-                copy_kv_slot(g1.kv_base + b1, g0.kv_base + dst, src_len, g1.step[b1]);
+                std::swap(g0.kv_slot[dst], g1.kv_slot[b1]);
                 g0.item_idx[dst] = g1.item_idx[b1]; g0.cur_tok[dst] = g1.cur_tok[b1];
                 g0.step[dst] = g1.step[b1]; g0.dead[dst] = false;
                 g1.dead[b1] = true;
@@ -876,13 +910,12 @@ public:
         while (g0.has_live() || g1.has_live()) {
             try_tail_merge();
             if (use_fpga && g0.has_live() && g1.has_live()) {
-                step_dual_pingpong(drv, g0, g1, src_len, tok0, tok1, pl_us, ps_us, ref);
-                steps_done += 2;
-                commit_and_refill(g0, tok0);
-                commit_and_refill(g1, tok1);
+                run_dual_ring(drv, raw_enc, in_fp16, n_items, src_len, max_steps,
+                              g0, g1, next_q, out_seqs, pl_us, ps_us, ref, steps_done, tok0, tok1);
             } else {
                 UmdGroup& ag = g0.has_live() ? g0 : g1;
-                step_single_group(drv, ag, src_len, use_fpga, tok0, pl_us, ps_us);
+                if (use_fpga) finish_single_fpga(drv, ag, 0, src_len, tok0, pl_us, ps_us, ref);
+                else step_single_group_arm(drv, ag, src_len, tok0, pl_us, ps_us);
                 steps_done += 1;
                 commit_and_refill(ag, tok0);
             }

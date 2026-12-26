@@ -305,8 +305,9 @@ def run_fpga_pure_demo(
     hud = _DemoHud(stem, total_pages, offload_info, fpga_dev, t_total0)
 
     q_s0: queue.Queue = queue.Queue(maxsize=4)
-    q_s2: queue.Queue = queue.Queue(maxsize=6)
-    q_s3_enc: queue.Queue = queue.Queue(maxsize=6)
+    q_s2: queue.Queue = queue.Queue(maxsize=8)
+    q_s3_enc: queue.Queue = queue.Queue(maxsize=16)
+    q_render: queue.Queue = queue.Queue(maxsize=16)
     errs: list[BaseException] = []
     all_ann_imgs: list = []
     all_pages_meta: list[dict] = []
@@ -357,77 +358,143 @@ def run_fpga_pure_demo(
                 mfd_inputs = _extract_formula_inputs(lay_res)
                 if onboard_runner is not None:
                     use_cold_ignite = (not cold_ignited) and (ci == 0) and q_s3_enc.empty()
-                    for flist, bf, sidx, enc_hs, is_final in onboard_runner.iter_encode_chunk_swin(
+                    for flist, pool_items, is_final in onboard_runner.iter_encode_chunk_items(
                         mfd_inputs, np_imgs,
                         burst_size=8 if use_cold_ignite else 0,
                         should_burst=q_s3_enc.empty if use_cold_ignite else None,
                         max_bursts=1,
                         interline_enable=True,
                     ):
-                        if enc_hs is not None:
+                        if pool_items:
                             cold_ignited = True
-                        q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, (flist, bf, sidx, enc_hs), is_final))
+                        q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, flist, pool_items, is_final))
                 else:
-                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, None, True))
+                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, None, None, True))
         except BaseException as exc:
             errs.append(exc)
         finally:
             q_s3_enc.put(None)
 
-    def _s3_worker() -> None:
-        chunk_s3_ms = 0.0
-        first_ignite_logged = False
+    def _emit_chunk(ci: int, ws: int, pils: list, lay_res: list, f_pages: list, s0_ms: float, s2_ms: float, s3_ms: float) -> None:
+        new_meta = []
+        for off, (pil, lr, fr) in enumerate(zip(pils, lay_res, f_pages)):
+            pno = ws + off + 1
+            ann, meta = annotate_layout_page(pil, lr, fr, pno, total_pages)
+            jpg_p = pages_dir / f"page_{pno:03d}.jpg"
+            ann.save(str(jpg_p), "JPEG", quality=88)
+            meta["img_rel"] = str(jpg_p.relative_to(ROOT)).replace("\\", "/")
+            all_ann_imgs.append(ann)
+            all_pages_meta.append(meta)
+            new_meta.append(meta)
+            print(f"[FPGA p{pno:02d}/{total_pages}] 区域={meta['layout_total']} 行内={meta['inline_formulas']} 行间={meta['display_formulas']}", flush=True)
+            for fi in meta["formulas"][:4]:
+                print(f"   [{fi['label_zh']} {fi['score']:.2f}] {fi['latex'][:96]}", flush=True)
+            pil.close()
+        rec = {
+            "doc": stem, "chunk_idx": ci, "pages": len(pils),
+            "s0_s": round(s0_ms / 1000.0, 2), "s1_s": 0.0,
+            "s2_s": round(s2_ms / 1000.0, 2), "s3_s": round(s3_ms / 1000.0, 2),
+            "s4_s": 0.0, "s5_s": 0.0,
+        }
+        chunk_records.append(rec)
+        hud.on_s3_chunk(rec, new_meta)
+
+    def _render_worker() -> None:
         try:
             while True:
-                item = q_s3_enc.get()
-                if item is None:
+                pkt = q_render.get()
+                if pkt is None:
                     break
-                ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, enc_pack, is_final = item
-                ts = time.perf_counter()
-                if not first_ignite_logged and enc_pack is not None and enc_pack[3] is not None:
-                    first_ignite_logged = True
-                    print(f"[FPGA_IGNITE] first {len(enc_pack[2])}-formula burst dispatched at t={ts - t_exec0:.2f}s", flush=True)
-                with torch.inference_mode():
-                    if onboard_runner is not None and enc_pack is not None:
-                        f_pages = onboard_runner.decode_chunk_fpga(*enc_pack)
-                    else:
-                        f_pages = mfr_model.batch_predict(mfd_inputs, np_imgs, batch_size=16, interline_enable=True)
-                chunk_s3_ms += (time.perf_counter() - ts) * 1000.0
-                if not is_final:
-                    continue
-                s3_ms = chunk_s3_ms
-                chunk_s3_ms = 0.0
-                new_meta = []
-                for off, (pil, lr, fr) in enumerate(zip(pils, lay_res, f_pages)):
-                    pno = ws + off + 1
-                    ann, meta = annotate_layout_page(pil, lr, fr, pno, total_pages)
-                    jpg_p = pages_dir / f"page_{pno:03d}.jpg"
-                    ann.save(str(jpg_p), "JPEG", quality=88)
-                    meta["img_rel"] = str(jpg_p.relative_to(ROOT)).replace("\\", "/")
-                    all_ann_imgs.append(ann)
-                    all_pages_meta.append(meta)
-                    new_meta.append(meta)
-                    print(f"[FPGA p{pno:02d}/{total_pages}] 区域={meta['layout_total']} 行内={meta['inline_formulas']} 行间={meta['display_formulas']}", flush=True)
-                    for fi in meta["formulas"][:4]:
-                        print(f"   [{fi['label_zh']} {fi['score']:.2f}] {fi['latex'][:96]}", flush=True)
-                    pil.close()
-                rec = {
-                    "doc": stem, "chunk_idx": ci, "pages": len(pils),
-                    "s0_s": round(s0_ms / 1000.0, 2), "s1_s": 0.0,
-                    "s2_s": round(s2_ms / 1000.0, 2), "s3_s": round(s3_ms / 1000.0, 2),
-                    "s4_s": 0.0, "s5_s": 0.0,
-                }
-                chunk_records.append(rec)
-                hud.on_s3_chunk(rec, new_meta)
+                _emit_chunk(*pkt)
         except BaseException as exc:
             errs.append(exc)
+
+    def _s3_worker() -> None:
+        first_ignite_logged = False
+        chunk_ctx: dict[int, dict] = {}
+        global_pool: list[tuple] = []
+        swin_eof = False
+        next_emit_ci = 0
+
+        def _ingest(pkt) -> None:
+            nonlocal swin_eof
+            if pkt is None:
+                swin_eof = True
+                return
+            ci, ws, _we, pils, _np, lay_res, s0_ms, s2_ms, _mfd, flist, pool_items, is_final = pkt
+            ctx = chunk_ctx.get(ci)
+            if ctx is None:
+                ctx = {"ws": ws, "pils": pils, "lay_res": lay_res, "f_pages": flist,
+                       "s0_ms": s0_ms, "s2_ms": s2_ms, "s3_ms": 0.0, "pending": 0, "done": False}
+                chunk_ctx[ci] = ctx
+            for is_disp, area, f_ref, enc_row in pool_items:
+                ctx["pending"] += 1
+                global_pool.append((is_disp, area, ci, f_ref, enc_row))
+            if is_final:
+                ctx["done"] = True
+
+        def _flush_ready() -> None:
+            nonlocal next_emit_ci
+            while next_emit_ci in chunk_ctx:
+                ctx = chunk_ctx[next_emit_ci]
+                if not (ctx["done"] and ctx["pending"] == 0):
+                    break
+                chunk_ctx.pop(next_emit_ci)
+                q_render.put((next_emit_ci, ctx["ws"], ctx["pils"], ctx["lay_res"],
+                              ctx["f_pages"], ctx["s0_ms"], ctx["s2_ms"], ctx["s3_ms"]))
+                next_emit_ci += 1
+
+        try:
+            if onboard_runner is None:
+                while True:
+                    item = q_s3_enc.get()
+                    if item is None:
+                        break
+                    ci, ws, _we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, _fl, _pi, _fin = item
+                    ts = time.perf_counter()
+                    with torch.inference_mode():
+                        f_pages = mfr_model.batch_predict(mfd_inputs, np_imgs, batch_size=16, interline_enable=True)
+                    _emit_chunk(ci, ws, pils, lay_res, f_pages, s0_ms, s2_ms, (time.perf_counter() - ts) * 1000.0)
+                return
+            while True:
+                if not global_pool and not swin_eof:
+                    _ingest(q_s3_enc.get())
+                while not swin_eof:
+                    try:
+                        _ingest(q_s3_enc.get_nowait())
+                    except queue.Empty:
+                        break
+                _flush_ready()
+                if not global_pool:
+                    if swin_eof:
+                        break
+                    continue
+                global_pool.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                batch = global_pool[: onboard_runner.max_queue_n]
+                del global_pool[: len(batch)]
+                ts = time.perf_counter()
+                if not first_ignite_logged:
+                    first_ignite_logged = True
+                    print(f"[FPGA_IGNITE] first {len(batch)}-formula burst dispatched at t={ts - t_exec0:.2f}s", flush=True)
+                with torch.inference_mode():
+                    onboard_runner.decode_pooled_items(batch)
+                per_ms = (time.perf_counter() - ts) * 1000.0 / max(len(batch), 1)
+                for _d, _a, ci, _ref, _enc in batch:
+                    chunk_ctx[ci]["s3_ms"] += per_ms
+                    chunk_ctx[ci]["pending"] -= 1
+                _flush_ready()
+        except BaseException as exc:
+            errs.append(exc)
+        finally:
+            q_render.put(None)
 
     t0_th = threading.Thread(target=_s0_worker, daemon=True, name="demo_s0")
     t2_th = threading.Thread(target=_s2_worker, daemon=True, name="demo_s2")
     t3e_th = threading.Thread(target=_s3_swin_worker, daemon=True, name="demo_s3_swin")
     t3_th = threading.Thread(target=_s3_worker, daemon=True, name="demo_s3_fpga")
-    t0_th.start(); t2_th.start(); t3e_th.start(); t3_th.start()
-    t0_th.join(); t2_th.join(); t3e_th.join(); t3_th.join()
+    tr_th = threading.Thread(target=_render_worker, daemon=True, name="demo_render")
+    t0_th.start(); t2_th.start(); t3e_th.start(); t3_th.start(); tr_th.start()
+    t0_th.join(); t2_th.join(); t3e_th.join(); t3_th.join(); tr_th.join()
     torch.set_num_threads(orig_thr)
     if errs:
         fpga_dev.close()

@@ -348,6 +348,11 @@ public:
         std::memcpy(x_slot_ptr(slot), data, nbytes);
     }
 
+    void read_raw_x_slot(int slot, void* dst, size_t nbytes) const {
+        if (!ready_ || nbytes > 32768u) return;
+        std::memcpy(dst, x_slot_ptr(slot), nbytes);
+    }
+
     void stage_raw_x_batch(const void* data, size_t nbytes) {
         stage_raw_x_slot(0, data, nbytes);
     }
