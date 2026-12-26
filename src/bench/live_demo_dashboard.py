@@ -243,7 +243,7 @@ class DemoRunner:
         flag = "-StartTensorServer"
         sw_cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File",
                   str(ROOT / "pynq" / "src" / "scripts" / "deploy_pynq1.ps1"),
-                  "-SkipModels", "-SkipBuild", flag]
+                  "-SkipModels", "-SkipBuild", "-FlashBitstream", flag]
         with self.lock:
             self.logs.append(f"[SWITCH] 自动切换板端至端口 {req} ({flag})...")
         p = subprocess.Popen(sw_cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")

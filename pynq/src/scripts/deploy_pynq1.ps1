@@ -125,7 +125,7 @@ if ($FlashBitstream) {
 
 if (-not $SkipBuild) {
     Write-Host "[5/6] Building decode_server and tensor_server natively on $BoardHost..."
-    ssh $BoardHost "cd ~/llm_infra/src && make -j2 decode_server tensor_server && install -m 755 decode_server ~/llm_infra/bin/decode_server && install -m 755 tensor_server ~/llm_infra/bin/tensor_server && ls -lh ~/llm_infra/bin/"
+    ssh $BoardHost "cd ~/llm_infra/src && make clean && make -j2 decode_server tensor_server && install -m 755 decode_server ~/llm_infra/bin/decode_server && install -m 755 tensor_server ~/llm_infra/bin/tensor_server && ls -lh ~/llm_infra/bin/"
     if ($LASTEXITCODE -ne 0) { throw "Native C++ build failed" }
 } else {
     Write-Host "[5/6] Skipping native build (-SkipBuild)."
@@ -133,18 +133,19 @@ if (-not $SkipBuild) {
 
 if ($StartTensorServer) {
     Write-Host "[5.5/6] Starting tensor_server on port $TensorPort with ${CmaMb} MB CMA (xlnk_reset + ladder fallback)..."
-    $startScript = @"
+    $startScript = @'
 echo xilinx | sudo -S bash -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
 echo xilinx | sudo -S python3 -c 'from pynq import Xlnk; Xlnk().xlnk_reset()'
-for mb in $CmaMb 96 92 88 80; do
-    echo xilinx | sudo -S bash -c "OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port $TensorPort --cma-mb \`$mb > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &"
+for mb in __CMAMB__ 96 92 88 80; do
+    echo xilinx | sudo -S bash -c "OMP_NUM_THREADS=2 nohup /home/xilinx/llm_infra/bin/tensor_server --port __PORT__ --cma-mb ${mb} > /home/xilinx/llm_infra/tensor_server.log 2>&1 < /dev/null &"
     sleep 1.2
-    ss -tln | grep -q ':$TensorPort ' && break
+    ss -tln | grep -q ':__PORT__ ' && break
 done
 cat /home/xilinx/llm_infra/tensor_server.log
 ps -ef | grep '[t]ensor_server'
-ss -tln | grep ':$TensorPort '
-"@
+ss -tln | grep ':__PORT__ '
+'@
+    $startScript = $startScript.Replace("__CMAMB__", [string]$CmaMb).Replace("__PORT__", [string]$TensorPort)
     $startScript | ssh $BoardHost "tr -d '\r' | bash -s"
     if ($LASTEXITCODE -ne 0) { throw "tensor_server failed to start or is not listening on port $TensorPort" }
 }

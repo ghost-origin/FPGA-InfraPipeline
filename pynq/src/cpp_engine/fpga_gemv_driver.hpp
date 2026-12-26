@@ -152,6 +152,17 @@ public:
         bias_pool_used_ = 0;
         w_pool_used_ = 0;
 
+        uint32_t ap_init = read_reg(REG_AP_CTRL);
+        if ((ap_init & ~0x80u) != 0x04u) {
+            std::fprintf(
+                stderr,
+                "[FPGA ERROR] Unexpected AP_CTRL=0x%08x at 0x%08x (expect 0x04 for q8_gemv_4hp.bit; "
+                "refusing to run on default base.bin). Flash q8_gemv_4hp.bit first!\n",
+                ap_init, FPGA_GEMV_BASE_ADDR
+            );
+            cleanup();
+            return false;
+        }
         write_reg(REG_GIE, 1u);
         write_reg(REG_IER, 1u);
         write_addr64(REG_X_IN_LO, x_phy_);
