@@ -1,7 +1,6 @@
-"""External PyTorch accelerator library targeting PYNQ-Z2 v5 Q8_0/W4A8 + compact subgraphs."""
+"""External PyTorch accelerator library targeting PYNQ-Z2 Q8_0/W4A8 FPGA engines."""
 
-from . import functional, nn, pipeline
-from .autograd import FpgaLinearAutograd
+from . import functional, nn
 from .client import CapsInfo, DeviceTelemetry, FpgaDevice, FutureTensor, PingInfo
 from .exceptions import (
     FpgaConfigError,
@@ -16,15 +15,13 @@ from .exceptions import (
 from .nn import (
     CompactSubgraph,
     FpgaConv2d,
-    FpgaGRU,
     FpgaLayerNorm,
     FpgaLinear,
     FusedFFN,
     FusedMLP,
     Q8Linear,
-    sync_model_weights,
 )
-from .offload import OffloadReport, offload_ccpn_anchor, offload_conv2d, offload_module, restore_module
+from .offload import OffloadReport, offload_conv2d, offload_module, restore_module
 from .quant import (
     pack_input_q8_batch,
     pack_weight_q8_4ch,
@@ -34,26 +31,13 @@ from .quant import (
     q8_row_words,
     w4_row_words,
 )
-from .rl import (
-    VALID_ANCHOR_MODES,
-    AsyncAnchorRunner,
-    FrozenAnchorCache,
-    FrozenAnchorReuse,
-    extract_tensor_dict,
-)
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
     "functional",
     "nn",
-    "pipeline",
-    "AsyncAnchorRunner",
-    "FrozenAnchorCache",
-    "FrozenAnchorReuse",
-    "VALID_ANCHOR_MODES",
-    "extract_tensor_dict",
     "CapsInfo",
     "CompactSubgraph",
     "DeviceTelemetry",
@@ -62,12 +46,10 @@ __all__ = [
     "FpgaConv2d",
     "FpgaDevice",
     "FpgaError",
-    "FpgaGRU",
     "FpgaHardwareError",
     "FpgaInvalidHandleError",
     "FpgaLayerNorm",
     "FpgaLinear",
-    "FpgaLinearAutograd",
     "FpgaOOMError",
     "FpgaProtocolError",
     "FpgaShapeError",
@@ -77,7 +59,6 @@ __all__ = [
     "OffloadReport",
     "PingInfo",
     "Q8Linear",
-    "offload_ccpn_anchor",
     "offload_conv2d",
     "offload_module",
     "pack_input_q8_batch",
@@ -87,6 +68,5 @@ __all__ = [
     "pad_dim",
     "q8_row_words",
     "restore_module",
-    "sync_model_weights",
     "w4_row_words",
 ]

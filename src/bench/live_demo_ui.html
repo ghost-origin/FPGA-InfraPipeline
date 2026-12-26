@@ -151,9 +151,7 @@
         <select id="demoPdfSel" onchange="onSamplePdfChange()" style="padding:4px 8px;font-size:11.5px">
           <option value="samples/02_hamiltonian_nn_16p.pdf">02_hamiltonian_nn_16p.pdf</option>
         </select>
-        <label style="font-size:11.5px;color:var(--sub);display:inline-flex;align-items:center;gap:4px">
-          <input type="checkbox" id="chkLmHead" checked /> 启用板内 8 层闭环解码 (仅头尾两次通信 · 路线甲)
-        </label>
+        <span class="pill ok">板内 8 层闭环解码 · 仅头尾通信</span>
         <a id="lnkAnnPdf" class="link-btn" href="#" target="_blank" style="display:none">打开完整标注 PDF</a>
         <a id="lnkSumMd" class="link-btn" href="#" target="_blank" style="display:none">打开公式摘要 MD</a>
       </span>
@@ -255,10 +253,9 @@ dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("over
 
 async function startDemo() {
   userPickedPage = null;
-  const useLm = $("chkLmHead").checked;
   const r = await fetch("/api/run", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({mode: "fpga_pure_demo", pdf: selectedPdfRel, use_lm_head: useLm}),
+    body: JSON.stringify({mode: "fpga_pure_demo", pdf: selectedPdfRel}),
   });
   const d = await r.json();
   if (!d.ok) alert(d.message);

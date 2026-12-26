@@ -22,25 +22,8 @@ def _get_buf_cache() -> dict[tuple[int, int], tuple[np.ndarray, ...]]:
 
 
 def _copy_tensor_to_cpu_f32(x: torch.Tensor) -> np.ndarray:
-    """Copy tensor to contiguous CPU float32 numpy without global CUDA sync."""
-    x_det = x.detach()
-    if not x_det.is_cuda:
-        return x_det.to(dtype=torch.float32).contiguous().numpy()
-    shape = tuple(x_det.shape)
-    pin_cache = getattr(_TLS, "pin_d2h_cache", None)
-    if pin_cache is None:
-        pin_cache = {}
-        _TLS.pin_d2h_cache = pin_cache
-    buf = pin_cache.get(shape)
-    if buf is None:
-        buf = torch.empty(shape, dtype=torch.float32, pin_memory=True)
-        if len(pin_cache) < 32:
-            pin_cache[shape] = buf
-    buf.copy_(x_det, non_blocking=True)
-    ev = torch.cuda.Event()
-    ev.record(torch.cuda.current_stream(x_det.device))
-    ev.synchronize()
-    return buf.numpy()
+    """Return contiguous CPU float32 numpy view/copy of tensor."""
+    return x.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
 
 
 def pad_dim(dim: int, align: int) -> int:

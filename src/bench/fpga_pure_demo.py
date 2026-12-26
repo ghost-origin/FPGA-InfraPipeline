@@ -37,7 +37,7 @@ from mineru.utils.enum_class import ImageType, ModelPath  # noqa: E402
 from mineru.utils.models_download_utils import auto_download_and_get_model_root_path  # noqa: E402
 from mineru.utils.pdf_image_tools import load_images_from_pdf_doc  # noqa: E402
 from mineru.utils.pdfium_guard import close_pdfium_document, get_pdfium_document_page_count, open_pdfium_document  # noqa: E402
-from src.fpga_torch import FpgaConv2d, FpgaDevice, FpgaLinear, FusedFFN, offload_conv2d, offload_module  # noqa: E402
+from src.fpga_torch import FpgaConv2d, FpgaDevice, FusedFFN, offload_conv2d, offload_module  # noqa: E402
 
 
 class _ZeroReadingOrder(nn.Module):
@@ -45,33 +45,9 @@ class _ZeroReadingOrder(nn.Module):
         return boxes.new_zeros((int(boxes.shape[0]), int(boxes.shape[1]), int(boxes.shape[1])))
 
 
-class _FpgaArgmaxLmHead(nn.Module):
-    """Wraps UniMERNet 768->50000 lm_head with on-chip Q8_0 ACT_ARGMAX (4 B/row return)."""
-
-    def __init__(self, orig_lm: nn.Linear, device: FpgaDevice, precision: str = "q8") -> None:
-        super().__init__()
-        self.vocab_size = int(orig_lm.out_features)
-        self.in_features = int(orig_lm.in_features)
-        self.precision = precision
-        self.fpga_lin = FpgaLinear.from_linear(orig_lm, device=device, act="argmax", precision=precision)
-        self.calls = 0
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        self.calls += 1
-        orig_shape = x.shape
-        x_2d = x.reshape(-1, orig_shape[-1])
-        ids = self.fpga_lin(x_2d).to(dtype=torch.long)
-        logits = torch.zeros((x_2d.shape[0], self.vocab_size), dtype=x.dtype, device=x.device)
-        logits.scatter_(1, ids.unsqueeze(1), 100.0)
-        return logits.reshape(*orig_shape[:-1], self.vocab_size)
-
-
 def _load_and_offload_models(
     fpga_dev: FpgaDevice,
     rtdetr_precision: str = "w4",
-    swin_ffn_blocks: int = 6,
-    use_lm_head: bool = True,
-    onboard_decoder: bool = True,
     offload_hgnet_s3: bool = True,
     unimer_board_dir: str = "/home/xilinx/llm_infra/models/unimer_dec",
 ) -> tuple[PPDocLayoutV2LayoutModel, UnimernetModel, dict]:
@@ -88,64 +64,25 @@ def _load_and_offload_models(
     rt_rep = offload_module(
         layout_model.model.model.decoder, fpga_dev, min_params=65536, fuse_ffn=True,
         only_fused_ffn=True, max_cma_mb=98.0, precision=rtdetr_precision,
-        fpga_max_batch=None, keep_originals=False, fallback_device="cpu",
     )
-    if onboard_decoder:
-        s3_ops, s3_params, s3_layers = 0, 0, []
-        if offload_hgnet_s3:
-            s3_rep = offload_conv2d(
-                layout_model.model.model.backbone.model.encoder.stages[3], fpga_dev,
-                min_params=100_000, max_cma_mb=98.0, precision="w4",
-                module_filter=lambda p, m: ("aggregation" in p) and getattr(m, "convolution", None) is not None and m.convolution.kernel_size == (1, 1),
-            )
-            s3_ops, s3_params, s3_layers = s3_rep.offloaded_linear, s3_rep.params_offloaded, s3_rep.layer_names
-        cma_mb, w_cnt, _load_us = fpga_dev.unimer_load(unimer_board_dir, reset_pool=False)
-        dec_params = 100_597_760
-        offload_info = {
-            "enabled": True, "profile": "fpga_route_a_closed_loop", "gpu_vlm_used": False,
-            "onboard_decoder": True, "rtdetr_fused_ffn": rt_rep.fused_ffn_pairs,
-            "hgnet_s3_conv2d": s3_ops, "unimernet_fused_ffn": 8, "swin_fused_ffn": 0,
-            "lm_head_argmax_q8": True, "board_weight_handles": w_cnt,
-            "offloaded_linears": rt_rep.offloaded_linear + s3_ops + 81,
-            "params_offloaded_m": round((rt_rep.params_offloaded + s3_params + dec_params) / 1e6, 2),
-            "cma_used_mb": round(cma_mb, 2),
-            "layers": rt_rep.layer_names + s3_layers + ["UnimerDecoderEngine:8L_ClosedLoop(W4A8)+lm_head(Q8_ARGMAX,76.64MiB)"],
-        }
-        return layout_model, mfr_model, offload_info
-    dec_rep = offload_module(
-        mfr_model.model.decoder.model.decoder, fpga_dev, min_params=65536, fuse_ffn=True,
-        only_fused_ffn=True, max_ffn_blocks=8, max_cma_mb=98.0, precision="w4",
-        fpga_max_batch=None, keep_originals=False, fallback_device="cpu",
-    )
-    sw_pairs, sw_lin, sw_params, sw_layers = 0, 0, 0, []
-    if swin_ffn_blocks > 0:
-        swin3 = mfr_model.model.encoder.encoder.layers[3]
-        start_b = max(0, 6 - int(swin_ffn_blocks))
-        sufs = tuple(f"blocks.{i}" for i in range(start_b, 6))
-        sw_rep = offload_module(
-            swin3, fpga_dev, min_params=65536, fuse_ffn=True, only_fused_ffn=True,
-            max_ffn_blocks=int(swin_ffn_blocks), max_cma_mb=98.0, precision="w4",
-            module_filter=lambda p, _m: p.endswith(sufs), fpga_max_batch=None,
-            keep_originals=False, fallback_device="cpu",
+    s3_ops, s3_params, s3_layers = 0, 0, []
+    if offload_hgnet_s3:
+        s3_rep = offload_conv2d(
+            layout_model.model.model.backbone.model.encoder.stages[3], fpga_dev,
+            min_params=100_000, max_cma_mb=98.0, precision="w4",
+            module_filter=lambda p, m: ("aggregation" in p) and getattr(m, "convolution", None) is not None and m.convolution.kernel_size == (1, 1),
         )
-        sw_pairs, sw_lin, sw_params, sw_layers = sw_rep.fused_ffn_pairs, sw_rep.offloaded_linear, sw_rep.params_offloaded, sw_rep.layer_names
-
-    lm_params, lm_enabled = 0, False
-    if use_lm_head:
-        orig_lm = mfr_model.model.decoder.lm_head
-        lm_params = int(orig_lm.weight.numel())
-        mfr_model.model.decoder.lm_head = _FpgaArgmaxLmHead(orig_lm, fpga_dev, precision="q8")
-        lm_enabled = True
-
-    cma_mb = round(fpga_dev.ping().cma_used_mb, 2)
+        s3_ops, s3_params, s3_layers = s3_rep.offloaded_linear, s3_rep.params_offloaded, s3_rep.layer_names
+    cma_mb, w_cnt, _load_us = fpga_dev.unimer_load(unimer_board_dir, reset_pool=False)
     offload_info = {
-        "enabled": True, "profile": "fpga_pure_demo", "gpu_vlm_used": False,
-        "rtdetr_fused_ffn": rt_rep.fused_ffn_pairs, "unimernet_fused_ffn": dec_rep.fused_ffn_pairs,
-        "swin_fused_ffn": sw_pairs, "lm_head_argmax_q8": lm_enabled,
-        "offloaded_linears": rt_rep.offloaded_linear + dec_rep.offloaded_linear + sw_lin + (1 if lm_enabled else 0),
-        "params_offloaded_m": round((rt_rep.params_offloaded + dec_rep.params_offloaded + sw_params + lm_params) / 1e6, 2),
-        "cma_used_mb": cma_mb,
-        "layers": rt_rep.layer_names + dec_rep.layer_names + sw_layers + (["decoder.lm_head:FpgaArgmax(768->50000,q8)"] if lm_enabled else []),
+        "enabled": True, "profile": "fpga_route_a_closed_loop", "gpu_vlm_used": False,
+        "onboard_decoder": True, "rtdetr_fused_ffn": rt_rep.fused_ffn_pairs,
+        "hgnet_s3_conv2d": s3_ops, "unimernet_fused_ffn": 8, "swin_fused_ffn": 0,
+        "lm_head_argmax_q8": True, "board_weight_handles": w_cnt,
+        "offloaded_linears": rt_rep.offloaded_linear + s3_ops + 81,
+        "params_offloaded_m": round((rt_rep.params_offloaded + s3_params + 100_597_760) / 1e6, 2),
+        "cma_used_mb": round(cma_mb, 2),
+        "layers": rt_rep.layer_names + s3_layers + ["UnimerDecoderEngine:8L_ClosedLoop(W4A8)+lm_head(Q8_ARGMAX,76.64MiB)"],
     }
     return layout_model, mfr_model, offload_info
 
@@ -268,25 +205,21 @@ def run_fpga_pure_demo(
     port: int = 5001,
     chunk_pages: int = 4,
     rtdetr_precision: str = "w4",
-    swin_ffn_blocks: int = 6,
-    use_lm_head: bool = True,
-    onboard_decoder: bool = True,
     offload_hgnet_s3: bool = True,
     max_pages: int = 0,
     cpu_threads: int = 6,
 ) -> dict:
     """Zero-GPU pure-FPGA S0 -> S2 || S3 high-duty layout + formula demo."""
     t_total0 = time.perf_counter()
+    pdf_path, out_dir = pdf_path.resolve(), out_dir.resolve()
     orig_thr = torch.get_num_threads()
     torch.set_num_threads(max(1, int(cpu_threads)))
     fpga_dev = FpgaDevice(host, port, timeout=180.0, rx_fp16=True)
     fpga_dev.ping()
     layout_model, mfr_model, offload_info = _load_and_offload_models(
-        fpga_dev, rtdetr_precision=rtdetr_precision,
-        swin_ffn_blocks=swin_ffn_blocks, use_lm_head=use_lm_head,
-        onboard_decoder=onboard_decoder, offload_hgnet_s3=offload_hgnet_s3,
+        fpga_dev, rtdetr_precision=rtdetr_precision, offload_hgnet_s3=offload_hgnet_s3,
     )
-    onboard_runner = OnboardUnimerRunner(mfr_model, fpga_dev, max_queue_n=64) if onboard_decoder else None
+    onboard_runner = OnboardUnimerRunner(mfr_model, fpga_dev, max_queue_n=64)
     init_s = time.perf_counter() - t_total0
     stem = pdf_path.stem
     pdf_bytes = read_fn(str(pdf_path))
@@ -356,20 +289,17 @@ def run_fpga_pure_demo(
                     break
                 ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms = item
                 mfd_inputs = _extract_formula_inputs(lay_res)
-                if onboard_runner is not None:
-                    use_cold_ignite = (not cold_ignited) and (ci == 0) and q_s3_enc.empty()
-                    for flist, pool_items, is_final in onboard_runner.iter_encode_chunk_items(
-                        mfd_inputs, np_imgs,
-                        burst_size=8 if use_cold_ignite else 0,
-                        should_burst=q_s3_enc.empty if use_cold_ignite else None,
-                        max_bursts=1,
-                        interline_enable=True,
-                    ):
-                        if pool_items:
-                            cold_ignited = True
-                        q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, flist, pool_items, is_final))
-                else:
-                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, None, None, True))
+                use_cold_ignite = (not cold_ignited) and (ci == 0) and q_s3_enc.empty()
+                for flist, pool_items, is_final in onboard_runner.iter_encode_chunk_items(
+                    mfd_inputs, np_imgs,
+                    burst_size=8 if use_cold_ignite else 0,
+                    should_burst=q_s3_enc.empty if use_cold_ignite else None,
+                    max_bursts=1,
+                    interline_enable=True,
+                ):
+                    if pool_items:
+                        cold_ignited = True
+                    q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, flist, pool_items, is_final))
         except BaseException as exc:
             errs.append(exc)
         finally:
@@ -445,17 +375,6 @@ def run_fpga_pure_demo(
                 next_emit_ci += 1
 
         try:
-            if onboard_runner is None:
-                while True:
-                    item = q_s3_enc.get()
-                    if item is None:
-                        break
-                    ci, ws, _we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, _fl, _pi, _fin = item
-                    ts = time.perf_counter()
-                    with torch.inference_mode():
-                        f_pages = mfr_model.batch_predict(mfd_inputs, np_imgs, batch_size=16, interline_enable=True)
-                    _emit_chunk(ci, ws, pils, lay_res, f_pages, s0_ms, s2_ms, (time.perf_counter() - ts) * 1000.0)
-                return
             while True:
                 if not global_pool and not swin_eof:
                     _ingest(q_s3_enc.get())
@@ -589,9 +508,6 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=5001)
     ap.add_argument("--chunk-pages", type=int, default=4)
     ap.add_argument("--rtdetr-precision", choices=["w4", "q8"], default="w4")
-    ap.add_argument("--swin-ffn-blocks", type=int, default=6)
-    ap.add_argument("--no-lm-head", action="store_true")
-    ap.add_argument("--legacy-rpc-decoder", action="store_true")
     ap.add_argument("--no-hgnet-s3", action="store_true")
     ap.add_argument("--max-pages", type=int, default=0)
     ap.add_argument("--cpu-threads", type=int, default=12)
@@ -600,9 +516,8 @@ def main() -> None:
     rep = run_fpga_pure_demo(
         pathlib.Path(args.pdf), pathlib.Path(args.out_dir),
         host=args.host, port=args.port, chunk_pages=args.chunk_pages,
-        rtdetr_precision=args.rtdetr_precision, swin_ffn_blocks=args.swin_ffn_blocks,
-        use_lm_head=not args.no_lm_head, onboard_decoder=not args.legacy_rpc_decoder,
-        offload_hgnet_s3=not args.no_hgnet_s3, max_pages=args.max_pages, cpu_threads=args.cpu_threads,
+        rtdetr_precision=args.rtdetr_precision, offload_hgnet_s3=not args.no_hgnet_s3,
+        max_pages=args.max_pages, cpu_threads=args.cpu_threads,
     )
     out_j = pathlib.Path(args.out_json)
     out_j.parent.mkdir(parents=True, exist_ok=True)

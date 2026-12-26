@@ -1,31 +1,36 @@
-# Heterogeneous GPU + PYNQ-Z2 LLM Inference Infra
+# FPGA-InfraPipeline
 
-基于 RTX 4060 与 PYNQ-Z2 异构协同的大语言模型推理基础设施，北京邮电大学人工智能学院 EDA 技术课程期末大作业工程。
+基于赛灵思 PYNQ-Z2 开发板 Zynq-7020 片上系统的零独立显卡纯 FPGA 文档版面检测与数学公式识别异构加速系统，同时提供可复用的 PyTorch 外挂加速库 `fpga_torch` 与实时遥测可视化看板。
 
-## 1. 代码工程管理规范与目录结构
+## 1. 系统核心特性
 
-为了清晰解耦主机端、PYNQ 端软件以及 FPGA 硬件工程，并避免 Vivado 中间编译产物污染 Git 仓库，本项目统一采用如下目录规范：
+1. **零显卡与零主机回退双网络同驻**：在单片 XC7Z020 芯片的 100 MB 连续物理内存池中同时驻留 81.28 MB 量化权重，覆盖版面检测 `PP-DocLayoutV2` 的 6 层 RT-DETR 前馈网络及 `HGNetv2 stages.3` 一乘一聚合卷积，以及公式识别 `UniMERNet-small` 的全部 8 层解码器与 50,000 词表 `lm_head` 输出头，全程独立显卡显存占用为 0.0 MB 且主机版面回退次数为 0。
+2. **百兆赫兹四通道混合精度计算内核**：Vitis HLS 硬件内核支持 Q8_0 与 W4A8 两种分组量化模式，通过四路 64 位 AXI-HP 端口并行读数、片上 256 段查表激活电路与无除法尾数倒数上界量化机制，在 100.000 MHz 主频下实现零时序违例收敛。
+3. **板端闭环连续批处理与双槽深层重叠**：板端 `tensor_server` 实现仅头尾两次网络通信的 8 层闭环公式解码器，结合对称拆分交叉注意力双槽乒乓调度、按需动态增长紧凑键值缓存以及 ARM NEON 向量化核，在 `pi0.6_origin.pdf` 十八页实测中将核心执行耗时由初始逐层调用的 702.22 s 压降至 226.26 s，整机板端占空比达 95.3%，同芯片相对缓存双核 ARM NEON 实现 12.96x 至 14.16x 实测加速。
+4. **轻量 PyTorch 外挂加速库 `fpga_torch`**：提供 `FpgaDevice`、`FpgaLinear`、`FusedFFN`、`FusedMLP`、`CompactSubgraph`、`FpgaLayerNorm`、`FpgaConv2d` 以及自动图替换接口 `offload_module` 与 `offload_conv2d`。
 
-1. `models/`：存放模型下载与量化导出脚本，以及下载后的模型权重与分词器二进制文件。权重二进制文件由 `.gitignore` 忽略不入库，仅提交脚本与校验说明。
-2. `src/`：存放主机 PC 端源码，包含 RTX 4060 预填充与参考推理引擎、异构 PD 分离调度网关、压测基准脚本以及前端实时监控界面。
-3. `pynq/fpga/`：独立存放全部 FPGA 硬件相关工程与产物，与电脑端代码严格分离。
-   1. `pynq/fpga/hls/`：Vitis HLS C++ 加速核源码与仿真测试台。
-   2. `pynq/fpga/rtl/`：Verilog 顶层封装、AXI 接口与 LED 负载指示模块。
-   3. `pynq/fpga/constraints/`：板卡引脚与时序约束文件即 XDC 文件。
-   4. `pynq/fpga/vivado/`：Vivado Tcl 自动化建工程与综合脚本；临时编译目录 `build/` 被 Git 忽略，保证仓库轻量可复现。
-   5. `pynq/fpga/bitstream/`：最终验证通过、可直接部署上板的 `.bit` 与 `.hwh` 硬件镜像产物。
-4. `pynq/src/`：存放 PYNQ-Z2 ARM Linux 端的非 FPGA 源码，包含零依赖 C++ 异构解码服务端、AXI DMA 驱动封装以及板卡静态 IP 与部署脚本。
-5. `docs/`：设计方案文档、测试日志、性能图表与期末报告素材。
+## 2. 仓库目录结构
 
-## 2. 局域网固定拓扑
+1. `pynq/fpga/`：存放 FPGA 硬件源码、约束与交付比特流，包含 `hls/` 内 Vitis HLS 加速核源码与仿真台、`rtl/` 内 LED 指示模块、`constraints/` 内引脚约束、`vivado/` 内综合脚本，以及 `bitstream/` 内锁版 `q8_gemv_4hp.bit`、`q8_gemv_4hp.hwh` 与时序资源报告。
+2. `pynq/src/`：存放板端 ARM Linux C++ 守护服务与部署脚本，包含 `cpp_engine/` 中 `tensor_server.cpp`、`unimer_decoder_engine.hpp`、`unimer_neon_kernels.hpp`、`fpga_gemv_driver.hpp` 与 `compact_graph_engine.hpp`，以及 `scripts/` 中的烧录、编译与静态地址脚本。
+3. `src/fpga_torch/`：主机侧 PyTorch 外挂加速库，包含 `client.py`、`nn.py`、`offload.py`、`quant.py`、`functional.py` 与 `exceptions.py`。
+4. `src/bench/`：纯 FPGA 文档解析流水线 `fpga_pure_demo.py`、板端闭环调度器 `fpga_onboard_unimer.py`、标注渲染 `fpga_demo_render.py`、实时看板 `live_demo_dashboard.py` 与 `live_demo_ui.html`、演进基准 `bench_git_evolution_pi06.py`、同芯片验证 `bench_unimer_pl_vs_arm.py`、算子压测 `bench_v6_features.py` 与单元测试 `test_fpga_torch.py`。
+5. `scripts/matlab/` 与 `docs/`：分别存放实验数据统计分析 MATLAB 绘图脚本，以及设计说明、实测日志与图表。
 
-1. 主机有线网口 `以太网`：`192.168.2.1/24`，不设默认网关，保持 Wi-Fi 正常联网。
-2. 一号板卡 `pynq1`：`192.168.2.99/24`，SSH 免密登录，解码服务端口 `5000`。
-3. 二号板卡 `pynq2`：`192.168.2.100/24`，二阶段接入交换机后启用。
+## 3. 快速部署与复现
 
-## 3. 一键启动与基准复现
-
-1. 一键烧录比特流、拉起板端 FPGA 解码服务并启动本机监控网页：`powershell -ExecutionPolicy Bypass -File src/start_demo.ps1`，随后访问 `http://127.0.0.1:8000`。
-2. 完整硬件加速与并发聚合吞吐压测：`E:/anaconda/envs/mineru/python.exe src/bench/bench_fpga_accel.py`。
-3. 重建 FPGA 硬件镜像：先运行 `pynq/fpga/hls/build_hls.ps1`，再运行 `pynq/fpga/vivado/build_vivado.ps1`。
-
+1. 部署并启动 PYNQ-Z2 板端加速服务，板卡固定以太网地址为 `192.168.2.99` 且服务监听端口 `5001`：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File pynq/src/scripts/deploy_pynq1.ps1 -FlashBitstream -StartTensorServer
+   ```
+2. 启动实时遥测看板并在浏览器访问 `http://127.0.0.1:8765`：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File src/start_demo.ps1
+   ```
+3. 运行 `fpga_torch` 算子联调测试、同芯片等价验证与硬件算子压测：
+   ```powershell
+   E:/anaconda/envs/mineru/python.exe src/bench/test_fpga_torch.py
+   E:/anaconda/envs/mineru/python.exe src/bench/bench_unimer_pl_vs_arm.py
+   E:/anaconda/envs/mineru/python.exe src/bench/bench_v6_features.py
+   ```
+4. 如需从源码重建硬件比特流，依次执行 `pynq/fpga/hls/build_hls.ps1` 与 `pynq/fpga/vivado/build_vivado.ps1`。
