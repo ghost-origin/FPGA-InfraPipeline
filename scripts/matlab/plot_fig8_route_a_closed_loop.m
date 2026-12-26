@@ -61,9 +61,9 @@ yline(10.0, ':', 'Color', cRed, 'LineWidth', 1.1);
 text(3.55, 94.5, 'FPGA 90% 占空线', 'Color', [0.05 0.45 0.41], 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
 text(4.06, 25.5, 'PC 10% 红线', 'Color', cRed, 'FontSize', 7.8, 'FontWeight', 'bold', 'HorizontalAlignment', 'left');
 ylim([0 112]); ylabel('占空与效率 (%)', 'FontSize', 10, 'FontWeight', 'bold');
-title('(b) 16 页实测：旧版逐层 RPC 对比路线甲终版 (187.1s -> 88.9s)', 'FontSize', 10.6, 'FontWeight', 'bold');
-legend({'旧版逐层 RPC (187.05 s)', '连续批+双槽乒乓+动态让路 (88.93 s)'}, ...
-    'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.5);
+title(sprintf('(b) 16 页实测：旧版逐层 RPC 对比路线甲纯 FPGA 终版 (%.1fs -> %.1fs)', oldR.exec_s, newR.exec_s), 'FontSize', 10.6, 'FontWeight', 'bold');
+legend({sprintf('旧版逐层 RPC (%.2f s)', oldR.exec_s), sprintf('连续批+双槽乒乓+优先调度 (%.2f s, 零回退)', newR.exec_s)}, ...
+    'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.3);
 grid on; ax = gca; ax.GridAlpha = 0.22; box off;
 
 % (c) Execution Time & Ethernet Traffic Collapse
@@ -87,9 +87,9 @@ for j = 1:3
         'HorizontalAlignment', 'center', 'FontSize', 8.4, 'FontWeight', 'bold', 'Color', [0.05 0.45 0.41]);
 end
 ylim([0 595]); ylabel('耗时 (s) / 网络传输量 (MB)', 'FontSize', 10, 'FontWeight', 'bold');
-title('(c) 连续批+双槽乒乓+动态让路带来的耗时与网流坍塌 (-87.3%)', 'FontSize', 10.5, 'FontWeight', 'bold');
-legend({'旧版逐层 RPC (10,339 次通信)', '路线甲终版 (102式仅 5 批头尾传输)'}, ...
-    'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.4);
+title(sprintf('(c) 连续批+双槽乒乓+优先调度带来的耗时与网流坍塌 (-%.1f%%)', (1 - newNet / oldNet) * 100), 'FontSize', 10.4, 'FontWeight', 'bold');
+legend({'旧版逐层 RPC (10,339 次通信)', sprintf('纯 FPGA 终版 (102式仅 %d 批头尾传输)', nFS.unimer_batches)}, ...
+    'Location', 'northoutside', 'Orientation', 'horizontal', 'Box', 'off', 'FontSize', 8.3);
 grid on; ax = gca; ax.GridAlpha = 0.22; box off;
 
 % (d) Single-Board 100 MB CMA Co-Residency & 110.38M Resident Parameters
