@@ -186,11 +186,10 @@ def _run_version(spec: dict, pdf_path: pathlib.Path, out_root: pathlib.Path) -> 
     csv_p = out_root / f"{ver}_{ts}.csv"
     json_p = out_root / f"{ver}_{ts}.json"
     hud_p = ROOT / "tmp" / f"evo_hud_{ver}.json"
-    out_dir = ROOT / "tmp" / "evo_out" / ver
     if hud_p.exists():
         hud_p.unlink()
-
     wt_dir = ROOT if commit == "HEAD" else (WT_ROOT / ver)
+    out_dir = wt_dir / "output" / "evo_run"
     if commit != "HEAD":
         if wt_dir.exists():
             subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(wt_dir)], check=False)
@@ -212,7 +211,7 @@ def _run_version(spec: dict, pdf_path: pathlib.Path, out_root: pathlib.Path) -> 
     sampler = _TraceSampler(hud_p, csv_p)
     sampler.start()
     try:
-        rc = subprocess.run(cmd, cwd=str(wt_dir), env=env).returncode
+        rc = subprocess.run(cmd, cwd=str(wt_dir), env=env, timeout=int(spec.get("timeout_s", 1100))).returncode
     finally:
         n_pts = sampler.stop_and_save()
         if commit != "HEAD":
@@ -236,6 +235,9 @@ def _run_version(spec: dict, pdf_path: pathlib.Path, out_root: pathlib.Path) -> 
         "cma_used_mb": fs["cma_used_mb"], "params_m": fs["params_offloaded_m"],
         "total_ops": fs["total_ops"], "unimer_batches": fs.get("unimer_batches", fs["total_ops"]),
         "unimer_steps": fs.get("unimer_steps", 0),
+        "ffn_fpga_calls": fs.get("ffn_fpga_calls", 0),
+        "conv2d_fpga_calls": fs.get("conv2d_fpga_calls", 0),
+        "s2_host_fallback_calls": fs.get("s2_host_fallback_calls", 0),
         "net_tx_mb": fs["total_tx_mb"], "net_rx_mb": fs["total_rx_mb"],
         "net_total_mb": round(fs["total_tx_mb"] + fs["total_rx_mb"], 2),
         "boxes": rep["total_layout_boxes"], "formulas": tot_f, "empty_formulas": emp_f, "garble_formulas": garb_f,
@@ -249,7 +251,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pdf", default=str(PI06_PDF))
     ap.add_argument("--out-dir", default=str(OUT_ROOT))
-    ap.add_argument("--versions", default="v1_legacy_rpc,v2_closed_loop_b4,v3_cb_pingpong,v4_adaptive_yield")
+    ap.add_argument("--versions", default="v1_legacy_rpc,v2_closed_loop_b4,v3_cb_pingpong,v4_prio_sched_pure_fpga")
     args = ap.parse_args()
 
     pdf_p = pathlib.Path(args.pdf)
@@ -274,7 +276,7 @@ def main() -> None:
             "extra_args": ["--chunk-pages", "4", "--rtdetr-precision", "w4", "--cpu-threads", "6"],
         },
         {
-            "ver": "v4_adaptive_yield", "label": "V4 连续点火+让路 (HEAD)", "commit": "HEAD",
+            "ver": "v4_prio_sched_pure_fpga", "label": "V4 优先调度+连续点火 (HEAD)", "commit": "HEAD",
             "board_bin": "tensor_server",
             "extra_args": ["--chunk-pages", "4", "--rtdetr-precision", "w4", "--cpu-threads", "6"],
         },

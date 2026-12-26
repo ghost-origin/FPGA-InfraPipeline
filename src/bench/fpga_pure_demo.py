@@ -88,7 +88,7 @@ def _load_and_offload_models(
     rt_rep = offload_module(
         layout_model.model.model.decoder, fpga_dev, min_params=65536, fuse_ffn=True,
         only_fused_ffn=True, max_cma_mb=98.0, precision=rtdetr_precision,
-        fpga_max_batch=None, keep_originals=onboard_decoder, fallback_device="cpu",
+        fpga_max_batch=None, keep_originals=False, fallback_device="cpu",
     )
     if onboard_decoder:
         s3_ops, s3_params, s3_layers = 0, 0, []
@@ -99,9 +99,6 @@ def _load_and_offload_models(
                 module_filter=lambda p, m: ("aggregation" in p) and getattr(m, "convolution", None) is not None and m.convolution.kernel_size == (1, 1),
             )
             s3_ops, s3_params, s3_layers = s3_rep.offloaded_linear, s3_rep.params_offloaded, s3_rep.layer_names
-        for m in layout_model.model.modules():
-            if isinstance(m, (FusedFFN, FpgaConv2d)):
-                m.yield_when_busy = True
         cma_mb, w_cnt, _load_us = fpga_dev.unimer_load(unimer_board_dir, reset_pool=False)
         dec_params = 100_597_760
         offload_info = {
@@ -447,11 +444,15 @@ def run_fpga_pure_demo(
         for m in r.modules() if isinstance(m, FusedFFN)
     )
     conv_calls = sum(m.fpga_calls for m in layout_model.model.modules() if isinstance(m, FpgaConv2d))
+    s2_host_fb = sum(int(getattr(m, "host_calls", 0)) for m in layout_model.model.modules() if isinstance(m, (FusedFFN, FpgaConv2d)))
+    if s2_host_fb != 0:
+        raise RuntimeError(f"Anti-cheat violation: S2 offloaded layers fell back to host CPU {s2_host_fb} times!")
     lm_calls = int(getattr(mfr_model.model.decoder.lm_head, "calls", 0)) + tel.total_unimer_steps
     pc_unhidden_s = max(0.0, exec_s - w_ms / 1000.0)
     fpga_stats = {
         **offload_info, "hw_version": fpga_dev.hw_version,
-        "ffn_fpga_calls": ffn_calls, "conv2d_fpga_calls": conv_calls, "lm_head_calls": lm_calls,
+        "ffn_fpga_calls": ffn_calls, "conv2d_fpga_calls": conv_calls,
+        "s2_host_fallback_calls": s2_host_fb, "lm_head_calls": lm_calls,
         "unimer_batches": tel.total_unimer_batches, "unimer_steps": tel.total_unimer_steps,
         "swin_cpu_s": round(onboard_runner.swin_cpu_s, 2) if onboard_runner is not None else 0.0,
         "total_ops": tel.total_ops, "total_graph_ops": tel.total_graph_ops,

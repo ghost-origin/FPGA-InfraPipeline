@@ -247,6 +247,57 @@ class FutureTensor:
         return self._future.result(timeout=timeout)
 
 
+class _PriorityBoardLock:
+    """Strict priority mutex: short S2 FPGA ops always preempt queued S3 decoder waves."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._owner: int | None = None
+        self._hi_waiters = 0
+
+    def acquire(self, high_prio: bool = True) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if high_prio:
+                self._hi_waiters += 1
+                try:
+                    while self._owner is not None:
+                        self._cond.wait()
+                    self._owner = tid
+                finally:
+                    self._hi_waiters -= 1
+            else:
+                while self._owner is not None or self._hi_waiters > 0:
+                    self._cond.wait()
+                self._owner = tid
+
+    def release(self) -> None:
+        with self._cond:
+            self._owner = None
+            self._cond.notify_all()
+
+    def locked(self) -> bool:
+        return self._owner is not None
+
+    def __enter__(self) -> None:
+        self.acquire(high_prio=True)
+
+    def __exit__(self, *args) -> None:
+        self.release()
+
+    def low_priority(self):
+        lock = self
+
+        class _LowCtx:
+            def __enter__(self_c) -> None:
+                lock.acquire(high_prio=False)
+
+            def __exit__(self_c, *a) -> None:
+                lock.release()
+
+        return _LowCtx()
+
+
 class FpgaDevice:
     """Thread-safe persistent RPC handle to a PYNQ-Z2 v4 dual-precision tensor_server."""
 
@@ -265,7 +316,7 @@ class FpgaDevice:
         self.rx_fp16 = rx_fp16
         self.rx_fp16_min_elems = int(rx_fp16_min_elems)
         self._sock: socket.socket | None = None
-        self._lock = threading.Lock()
+        self._lock = _PriorityBoardLock()
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fpga_rpc")
         self._closed = False
         self._pool_epoch = 0
@@ -956,7 +1007,7 @@ class FpgaDevice:
             raise FpgaConfigError(f"Unsupported bsz={bsz} src_len={src_len}")
         x_np = enc_hs.detach().to("cpu", torch.float16 if in_fp16 else torch.float32).contiguous().numpy()
         flags = (UFLAG_USE_FPGA if use_fpga else 0) | (UFLAG_IN_FP16 if in_fp16 else 0)
-        with self._lock:
+        with self._lock.low_priority():
             t0 = time.perf_counter()
             self._inflight_start = t0
             sock = self._ensure_conn()

@@ -20,7 +20,7 @@ class OnboardUnimerRunner:
         mfr_model: UnimernetModel,
         fpga_dev: FpgaDevice,
         max_steps: int = 256,
-        max_queue_n: int = 64,
+        max_queue_n: int = 16,
     ) -> None:
         self.mfr_model = mfr_model
         self.model = mfr_model.model
