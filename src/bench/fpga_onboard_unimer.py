@@ -20,7 +20,7 @@ class OnboardUnimerRunner:
         mfr_model: UnimernetModel,
         fpga_dev: FpgaDevice,
         max_steps: int = 256,
-        max_queue_n: int = 16,
+        max_queue_n: int = 64,
     ) -> None:
         self.mfr_model = mfr_model
         self.model = mfr_model.model
@@ -56,9 +56,10 @@ class OnboardUnimerRunner:
         images: list,
         burst_size: int = 8,
         should_burst=None,
+        max_bursts: int = 1,
         interline_enable: bool = True,
     ):
-        """Graham LPT descending sort; continuously emit burst_size slices while downstream queue is empty."""
+        """Graham LPT descending sort; emit at most max_bursts cold-start slices, then full steady pool."""
         images_formula_list, backfill_list, image_info = [], [], []
         for mfd_res, image in zip(images_mfd_res, images):
             formula_list, crop_targets = self.mfr_model._build_formula_items(
@@ -77,11 +78,18 @@ class OnboardUnimerRunner:
         image_info.sort(key=lambda x: (x[0], x[1]), reverse=True)
         sorted_idx = [x[2] for x in image_info]
         sorted_crops = [x[3] for x in image_info]
-        pos, total = 0, len(sorted_crops)
+        pos, total, bursts_emitted = 0, len(sorted_crops), 0
         while pos < total:
             rem = total - pos
-            need_burst = (burst_size > 0) and (rem > burst_size) and (should_burst is not None and should_burst())
+            need_burst = (
+                (burst_size > 0)
+                and (bursts_emitted < max_bursts)
+                and (rem > burst_size)
+                and (should_burst is not None and should_burst())
+            )
             take = burst_size if need_burst else rem
+            if need_burst:
+                bursts_emitted += 1
             enc_sub = self._encode_crops(sorted_crops[pos : pos + take])
             nxt = pos + take
             yield images_formula_list, backfill_list, sorted_idx[pos:nxt], enc_sub, (nxt >= total)

@@ -244,6 +244,26 @@ def _run_version(spec: dict, pdf_path: pathlib.Path, out_root: pathlib.Path) -> 
         "peak_vram_mb": rep["peak_vram_mb"],
     }
     print(f"[DONE {ver}] exec={row['exec_s']}s duty={row['board_duty_pct']}% eff={row['board_wall_eff_pct']}% net={row['net_total_mb']}MB garble={garb_f}/{tot_f}", flush=True)
+    if ver == "v4_1_cold_ignite_lpt64":
+        if row["s2_host_fallback_calls"] != 0:
+            raise RuntimeError(f"Anti-cheat FAIL: s2_host_fallback_calls={row['s2_host_fallback_calls']} != 0")
+        if row["peak_vram_mb"] != 0.0:
+            raise RuntimeError(f"Anti-cheat FAIL: peak_vram_mb={row['peak_vram_mb']} != 0.0")
+        if row["empty_formulas"] != 0 or row["garble_formulas"] != 0:
+            raise RuntimeError(f"Quality FAIL: empty={row['empty_formulas']} garble={row['garble_formulas']}")
+        if pdf_path.name == "pi0.6_origin.pdf":
+            checks = [
+                ("conv2d_fpga_calls", row["conv2d_fpga_calls"] == 10, f"got {row['conv2d_fpga_calls']} != 10"),
+                ("ffn_fpga_calls", row["ffn_fpga_calls"] == 30, f"got {row['ffn_fpga_calls']} != 30"),
+                ("net_tx_mb", abs(row["net_tx_mb"] - 101.85) <= 0.5, f"got {row['net_tx_mb']} vs ~101.85"),
+                ("net_rx_mb", abs(row["net_rx_mb"] - 81.78) <= 0.5, f"got {row['net_rx_mb']} vs ~81.78"),
+                ("boxes", row["boxes"] == 518, f"got {row['boxes']} != 518"),
+                ("formulas", row["formulas"] == 219, f"got {row['formulas']} != 219"),
+            ]
+            bad = [f"{k}({msg})" for k, ok, msg in checks if not ok]
+            if bad:
+                raise RuntimeError("Workload-equivalence assertion FAIL: " + ", ".join(bad))
+            print("[ASSERT PASS] v4.1 anti-cheat & workload-equivalence 100% verified!", flush=True)
     return row
 
 
@@ -251,7 +271,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pdf", default=str(PI06_PDF))
     ap.add_argument("--out-dir", default=str(OUT_ROOT))
-    ap.add_argument("--versions", default="v1_legacy_rpc,v2_closed_loop_b4,v3_cb_pingpong,v4_prio_sched_pure_fpga")
+    ap.add_argument("--versions", default="v1_legacy_rpc,v2_closed_loop_b4,v3_cb_pingpong,v4_1_cold_ignite_lpt64")
     args = ap.parse_args()
 
     pdf_p = pathlib.Path(args.pdf)
@@ -276,7 +296,7 @@ def main() -> None:
             "extra_args": ["--chunk-pages", "4", "--rtdetr-precision", "w4", "--cpu-threads", "6"],
         },
         {
-            "ver": "v4_prio_sched_pure_fpga", "label": "V4 优先调度+连续点火 (HEAD)", "commit": "HEAD",
+            "ver": "v4_1_cold_ignite_lpt64", "label": "V4.1 冷启点火+64大池 (HEAD)", "commit": "HEAD",
             "board_bin": "tensor_server",
             "extra_args": ["--chunk-pages", "4", "--rtdetr-precision", "w4", "--cpu-threads", "6"],
         },

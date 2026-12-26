@@ -286,7 +286,7 @@ def run_fpga_pure_demo(
         swin_ffn_blocks=swin_ffn_blocks, use_lm_head=use_lm_head,
         onboard_decoder=onboard_decoder, offload_hgnet_s3=offload_hgnet_s3,
     )
-    onboard_runner = OnboardUnimerRunner(mfr_model, fpga_dev) if onboard_decoder else None
+    onboard_runner = OnboardUnimerRunner(mfr_model, fpga_dev, max_queue_n=64) if onboard_decoder else None
     init_s = time.perf_counter() - t_total0
     stem = pdf_path.stem
     pdf_bytes = read_fn(str(pdf_path))
@@ -336,7 +336,7 @@ def run_fpga_pure_demo(
                 pils = [d["img_pil"] for d in imgs]
                 np_imgs = [np.asarray(im) for im in pils]
                 ts = time.perf_counter()
-                with torch.inference_mode():
+                with torch.inference_mode(), fpga_dev._lock.high_priority_session():
                     lay_res = layout_model.batch_predict(pils, batch_size=min(4, len(pils)))
                 s2_ms = (time.perf_counter() - ts) * 1000.0
                 hud.on_s2_chunk(len(pils), f"S2 FPGA 版面完成 第 {ws+1} 至 {we+1} 页 ({s2_ms/1000:.2f} s)")
@@ -347,6 +347,7 @@ def run_fpga_pure_demo(
             q_s2.put(None)
 
     def _s3_swin_worker() -> None:
+        cold_ignited = False
         try:
             while True:
                 item = q_s2.get()
@@ -355,9 +356,16 @@ def run_fpga_pure_demo(
                 ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms = item
                 mfd_inputs = _extract_formula_inputs(lay_res)
                 if onboard_runner is not None:
+                    use_cold_ignite = (not cold_ignited) and (ci == 0) and q_s3_enc.empty()
                     for flist, bf, sidx, enc_hs, is_final in onboard_runner.iter_encode_chunk_swin(
-                        mfd_inputs, np_imgs, burst_size=8, should_burst=q_s3_enc.empty, interline_enable=True
+                        mfd_inputs, np_imgs,
+                        burst_size=8 if use_cold_ignite else 0,
+                        should_burst=q_s3_enc.empty if use_cold_ignite else None,
+                        max_bursts=1,
+                        interline_enable=True,
                     ):
+                        if enc_hs is not None:
+                            cold_ignited = True
                         q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, (flist, bf, sidx, enc_hs), is_final))
                 else:
                     q_s3_enc.put((ci, ws, we, pils, np_imgs, lay_res, s0_ms, s2_ms, mfd_inputs, None, True))

@@ -254,6 +254,8 @@ class _PriorityBoardLock:
         self._cond = threading.Condition(threading.Lock())
         self._owner: int | None = None
         self._hi_waiters = 0
+        self._hi_sessions = 0
+        self._session_tids: dict[int, bool] = {}
 
     def acquire(self, high_prio: bool = True) -> None:
         tid = threading.get_ident()
@@ -264,10 +266,13 @@ class _PriorityBoardLock:
                     while self._owner is not None:
                         self._cond.wait()
                     self._owner = tid
+                    if tid in self._session_tids and not self._session_tids[tid]:
+                        self._session_tids[tid] = True
+                        self._hi_sessions += 1
                 finally:
                     self._hi_waiters -= 1
             else:
-                while self._owner is not None or self._hi_waiters > 0:
+                while self._owner is not None or self._hi_waiters > 0 or self._hi_sessions > 0:
                     self._cond.wait()
                 self._owner = tid
 
@@ -284,6 +289,26 @@ class _PriorityBoardLock:
 
     def __exit__(self, *args) -> None:
         self.release()
+
+    def high_priority_session(self):
+        """Lazy-armed S2 chunk guard: arms on first FPGA op so Agg->FPN->RT-DETR completes atomically."""
+        lock = self
+
+        class _HiSessionCtx:
+            def __enter__(self_c) -> None:
+                tid = threading.get_ident()
+                with lock._cond:
+                    lock._session_tids[tid] = False
+
+            def __exit__(self_c, *a) -> None:
+                tid = threading.get_ident()
+                with lock._cond:
+                    armed = lock._session_tids.pop(tid, False)
+                    if armed:
+                        lock._hi_sessions = max(0, lock._hi_sessions - 1)
+                        lock._cond.notify_all()
+
+        return _HiSessionCtx()
 
     def low_priority(self):
         lock = self
