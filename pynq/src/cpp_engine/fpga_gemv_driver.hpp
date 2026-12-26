@@ -153,7 +153,7 @@ public:
         w_pool_used_ = 0;
 
         uint32_t ap_init = read_reg(REG_AP_CTRL);
-        if ((ap_init & ~0x80u) != 0x04u) {
+        if ((ap_init & 0x7Fu) != 0x04u) {
             std::fprintf(
                 stderr,
                 "[FPGA ERROR] Unexpected AP_CTRL=0x%08x at 0x%08x (expect 0x04 for q8_gemv_4hp.bit; "
