@@ -34,7 +34,11 @@ for i = 1:nVer
     instV = T.fpga_inst_pct(runMask);
     cpuV = T.cpu_pct(runMask);
     vramMax = max(T.vram_used_mb);
-    shortNames(i) = sprintf('V%d (%s)', i, S.commit(i));
+    if contains(S.version(i), "v4_1")
+        shortNames(i) = sprintf('V4.1 (%s)', S.commit(i));
+    else
+        shortNames(i) = sprintf('V%d (%s)', i, S.commit(i));
+    end
     allInst = [allInst; instV]; %#ok<AGROW>
     allGrp = [allGrp; repmat(i, numel(instV), 1)]; %#ok<AGROW>
 
