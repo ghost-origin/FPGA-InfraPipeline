@@ -14,6 +14,6 @@ if ($DeployBoard) {
 }
 
 Write-Host "[2/2] Launching FPGA-InfraPipeline live dashboard on http://127.0.0.1:$Port ..."
-$dashArgs = @((Join-Path $RepoRoot "src\bench\live_demo_dashboard.py"), "--port", "$Port")
+$dashArgs = @((Join-Path $RepoRoot "src\pipeline\live_demo_dashboard.py"), "--port", "$Port")
 if ($NoBrowser) { $dashArgs += "--no-browser" }
 & $PyExe @dashArgs

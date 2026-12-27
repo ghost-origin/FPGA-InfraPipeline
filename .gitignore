@@ -21,6 +21,21 @@ pynq/fpga/hls/export/*.zip
 pynq/fpga/vivado/build/
 pynq/fpga/vivado/vivado_proj/
 
+# Benchmark data, logs, Word documents, PDFs, and plotting scripts
+*.json
+*.csv
+*.docx
+*.m
+*.pdf
+scripts/matlab/
+docs/git_evolution_pi06/
+docs/live_traces/
+docs/figures/defense/
+docs/figures/fig*.png
+docs/figures/final_report/tikz_src/
+docs/EDA_DEFENSE_SHOWCASE.md
+docs/FPGA_GIT_EVOLUTION_REPORT.md
+
 # Model weight binaries and exported quantized blobs
 models/**/*.bin
 models/**/*.gguf
@@ -56,7 +71,7 @@ Thumbs.db
 .idea/
 *.swp
 *.bak
-samples/*.pdf
+samples/
 output/
 tmp/
 scratch/

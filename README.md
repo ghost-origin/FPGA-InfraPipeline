@@ -12,10 +12,11 @@
 ## 2. 仓库目录结构
 
 1. `pynq/fpga/`：存放 FPGA 硬件源码、约束与交付比特流，包含 `hls/` 内 Vitis HLS 加速核源码与仿真台、`rtl/` 内 LED 指示模块、`constraints/` 内引脚约束、`vivado/` 内综合脚本，以及 `bitstream/` 内锁版 `q8_gemv_4hp.bit`、`q8_gemv_4hp.hwh` 与时序资源报告。
-2. `pynq/src/`：存放板端 ARM Linux C++ 守护服务与部署脚本，包含 `cpp_engine/` 中 `tensor_server.cpp`、`unimer_decoder_engine.hpp`、`unimer_neon_kernels.hpp`、`fpga_gemv_driver.hpp` 与 `compact_graph_engine.hpp`，以及 `scripts/` 中的烧录、编译与静态地址脚本。
+2. `pynq/src/`：存放板端 ARM Linux C++ 驱动与解码引擎及部署脚本，包含 `cpp_engine/` 与 `scripts/` 两个子目录。
 3. `src/fpga_torch/`：主机侧 PyTorch 外挂加速库，包含 `client.py`、`nn.py`、`offload.py`、`quant.py`、`functional.py` 与 `exceptions.py`。
-4. `src/bench/`：纯 FPGA 文档解析流水线 `fpga_pure_demo.py`、板端闭环调度器 `fpga_onboard_unimer.py`、标注渲染 `fpga_demo_render.py`、实时看板 `live_demo_dashboard.py` 与 `live_demo_ui.html`、演进基准 `bench_git_evolution_pi06.py`、同芯片验证 `bench_unimer_pl_vs_arm.py`、算子压测 `bench_v6_features.py` 与单元测试 `test_fpga_torch.py`。
-5. `scripts/matlab/` 与 `docs/`：分别存放实验数据统计分析 MATLAB 绘图脚本，以及设计说明、实测日志与图表。
+4. `src/pipeline/`：纯 FPGA 文档解析主流水线 `fpga_pure_demo.py`、板端闭环调度器 `fpga_onboard_unimer.py`、标注渲染 `fpga_demo_render.py`、权重打包 `export_unimer_decoder_bin.py` 与实时看板 `live_demo_dashboard.py`、`live_demo_ui.html`、`live_trace_recorder.py`。
+5. `test/`：统一存放单元测试与全部实机基准脚本，包括 `test_fpga_torch.py`、`bench_v6_features.py`、`bench_unimer_pl_vs_arm.py` 与 `bench_git_evolution_pi06.py`。
+6. `docs/`：仅保留核心展示文档 [EDA_FINAL_REPORT.md](docs/EDA_FINAL_REPORT.md) 及其配图与 [DEMO_ACCEPTANCE_GUIDE.md](docs/DEMO_ACCEPTANCE_GUIDE.md)；原始 CSV、JSON 轨迹、Word 成品与 MATLAB 绘图脚本均已通过 `.gitignore` 隔离于本地。
 
 ## 3. 快速部署与复现
 
@@ -27,10 +28,10 @@
    ```powershell
    powershell -ExecutionPolicy Bypass -File src/start_demo.ps1
    ```
-3. 运行 `fpga_torch` 算子联调测试、同芯片等价验证与硬件算子压测：
+3. 运行 `fpga_torch` 算子单元测试、同芯片等价验证与硬件算子压测：
    ```powershell
-   E:/anaconda/envs/mineru/python.exe src/bench/test_fpga_torch.py
-   E:/anaconda/envs/mineru/python.exe src/bench/bench_unimer_pl_vs_arm.py
-   E:/anaconda/envs/mineru/python.exe src/bench/bench_v6_features.py
+   E:/anaconda/envs/mineru/python.exe test/test_fpga_torch.py
+   E:/anaconda/envs/mineru/python.exe test/bench_unimer_pl_vs_arm.py
+   E:/anaconda/envs/mineru/python.exe test/bench_v6_features.py
    ```
 4. 如需从源码重建硬件比特流，依次执行 `pynq/fpga/hls/build_hls.ps1` 与 `pynq/fpga/vivado/build_vivado.ps1`。
